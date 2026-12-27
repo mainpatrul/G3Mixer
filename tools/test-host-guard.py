@@ -2,8 +2,11 @@
 import pathlib, sys
 import subprocess
 
-guard = pathlib.Path(__file__).resolve().parents[1] / "build/G3Mixer.app/Contents/MacOS/g3-host-guard"
-if len(sys.argv) > 1: guard = pathlib.Path(sys.argv[1])
+build = pathlib.Path(__file__).resolve().parents[1] / "build"
+paths = [build / folder / "G3Mixer.app/Contents/MacOS/g3-host-guard" for folder in ("dist", "console", "")]
+guard = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else next((p for p in paths if p.is_file()), None)
+if not guard:
+    sys.exit("Build G3 Mixer before running tests")
 enter = ["c40b0000030b10010012ff", "c40b000003022100000bff", "c40b000003032100000aff"]
 restore = ["c40b00000302216400a7fe", "c40b00000303216400a6fe", "c40b0000030b10000013ff"]
 

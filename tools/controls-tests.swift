@@ -53,7 +53,12 @@ import AVFoundation
         take.beginTake()
         _ = take.testProcess([raw],names:["mic"],value:voice)
         take.finishTake()
-        let host = URL(fileURLWithPath:"build/console/G3Mixer.app/Contents/MacOS/g3-fx").standardizedFileURL
+        let hosts = ["dist", "console"].map {
+            URL(fileURLWithPath: "build/\($0)/G3Mixer.app/Contents/MacOS/g3-fx").standardizedFileURL
+        }
+        guard let host = hosts.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else {
+            throw MatrixError.message("Build G3 Mixer before running tests")
+        }
         let plugin = URL(fileURLWithPath:"build/fixture/Gain_artefacts/Release/VST3/Gain.vst3").standardizedFileURL.path
         voice.inserts = [Insert(path:plugin),Insert(path:plugin)]
         let wav = tmp.appendingPathComponent("export.wav")

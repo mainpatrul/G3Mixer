@@ -2,7 +2,12 @@ import Foundation
 enum MatrixError: Error { case message(String) }
 @main struct Test {
     static func main() throws {
-        let host = URL(fileURLWithPath: "build/console/G3Mixer.app/Contents/MacOS/g3-vst-host").standardizedFileURL
+        let hosts = ["dist", "console"].map {
+            URL(fileURLWithPath: "build/\($0)/G3Mixer.app/Contents/MacOS/g3-vst-host").standardizedFileURL
+        }
+        guard let host = hosts.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else {
+            throw MatrixError.message("Build G3 Mixer before running tests")
+        }
         let path = URL(fileURLWithPath: "build/test/Gain.vst3").standardizedFileURL.path
         let fx = try VSTWorker(path: path, executable: host)
         defer { fx.stop() }

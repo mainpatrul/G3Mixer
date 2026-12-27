@@ -86,14 +86,17 @@ zsh tools/package-arena.sh
 
 Скрипт зависимостей получает фиксированные версии JUCE, Steinberg VST3 interfaces и BlackHole в vendor. Для опционального шумоподавления перед сборкой укажи DFSOURCE с исходниками DeepFilterNet, лицензиями и собранной target/release/libdf.dylib, а также DFMODEL с путём к DeepFilterNet3_ll_onnx.tar.gz. Модель и сторонние библиотеки в репозиторий не входят. При распространении сборок учитывай условия лицензий зависимостей.
 
-Для запуска без установки открой `build/console/G3Mixer.app`.
+После полной сборки приложение находится в `build/dist/G3Mixer.app`, после пошаговой — в `build/console/G3Mixer.app`. Его можно запустить без установки пакета. Для работы виртуальных устройств нужны установленные драйверы.
 
 ## Проверки без физической карты
+
+Сначала собери приложение одним из способов выше. Если есть обе сборки, тесты используют `build/dist`.
 
 ```sh
 zsh tools/test-router.sh
 zsh tools/test-controls.sh
-python3 tools/test-host-guard.py build/console/G3Mixer.app/Contents/MacOS/g3-host-guard
+python3 tools/test-host-guard.py
+python3 tools/test-vst.py
 ```
 
 Чтение RGB и восстановление после сна требуют дополнительной проверки на устройстве. Энкодер пока не назначен.

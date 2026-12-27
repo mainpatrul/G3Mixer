@@ -3,12 +3,13 @@
 set -e
 cd "$(dirname "$0")"
 
-APP=${G3_APP_DEST:-build/G3Mixer.app}
+export MACOSX_DEPLOYMENT_TARGET=14.4
+APP=${G3_APP_DEST:-build/console/G3Mixer.app}
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 zsh tools/build-icon.sh
 cp build/icon/G3Mixer.icns "$APP/Contents/Resources/"
-DFSOURCE=${DFSOURCE:-vendor/DeepFilterNet}
-DFMODEL=${DFMODEL:-vendor/DeepFilterNet3_ll_onnx.tar.gz}
+DFSOURCE=${DFSOURCE:-build/df}
+DFMODEL=${DFMODEL:-$DFSOURCE/models/DeepFilterNet3_ll_onnx.tar.gz}
 if test -f "$DFSOURCE/target/release/libdf.dylib" && test -f "$DFMODEL"; then
   mkdir -p "$APP/Contents/Frameworks"
   cp "$DFSOURCE/target/release/libdf.dylib" "$APP/Contents/Frameworks/"
@@ -27,7 +28,7 @@ codesign --force --sign - "$APP/Contents/MacOS/g3-fx"
 cp vendor/JUCE/LICENSE.md "$APP/Contents/Resources/LICENSE-JUCE.md"
 CORE=(src/Studio.swift src/VSTWorker.swift src/G3Audio.swift src/TapMixer.swift src/AppMixer.swift src/G3HID.swift src/G3Config.swift src/MatrixState.swift src/MatrixEngine.swift src/DeepFilterProcessor.swift src/G3HostClient.swift)
 FW=(-framework AppKit -framework CoreAudio -framework AudioToolbox -framework IOKit -framework AVFoundation)
-FLAGS=(-O -swift-version 5)
+FLAGS=(-target arm64-apple-macosx14.4 -O -swift-version 5)
 
 swiftc "${FLAGS[@]}" -parse-as-library src/G3HostProtocol.swift tools/host-guard.swift \
   -framework IOKit -o "$APP/Contents/MacOS/g3-host-guard"

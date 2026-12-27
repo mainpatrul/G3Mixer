@@ -4,6 +4,12 @@
 <h1 align="center">G3 Mixer</h1>
 <p align="center">Неофициальный микшер для Maono G3 на Mac с Apple Silicon</p>
 <p align="center">
+  <a href="CHANGELOG.md"><img src="assets/badges/version.svg" alt="release v0.2.0"></a>
+  <a href="#установка"><img src="assets/badges/macos.svg" alt="macOS 14.4+"></a>
+  <a href="#сборка"><img src="assets/badges/chip.svg" alt="Apple Silicon arm64"></a>
+  <a href="THIRD_PARTY_NOTICES.md"><img src="assets/badges/license.svg" alt="license GPLv3 + AGPLv3"></a>
+</p>
+<p align="center">
   <strong><a href="https://github.com/mainpatrul/G3Mixer/releases/latest/download/G3Mixer.pkg">Скачать G3Mixer.pkg</a></strong> ·
   <a href="#установка">Установка</a> ·
   <a href="#сборка">Сборка</a> ·
@@ -91,3 +97,9 @@ python3 tools/test-host-guard.py build/console/G3Mixer.app/Contents/MacOS/g3-hos
 ```
 
 Чтение RGB и восстановление после сна требуют дополнительной проверки на устройстве. Энкодер пока не назначен.
+
+## Документы и лицензии
+
+[История версий](CHANGELOG.md) · [Как помочь](CONTRIBUTING.md) · [Безопасность](SECURITY.md) · [Сторонние компоненты](THIRD_PARTY_NOTICES.md)
+
+Основной код G3 Mixer распространяется по [GPLv3](LICENSE). Хост эффектов на JUCE и тестовый плагин используют [AGPLv3](LICENSES/AGPL-3.0-only.txt). Для исходников адаптера G3 Router действует GPLv3 или более поздняя версия. Подробности и исключения собраны в [уведомлениях](THIRD_PARTY_NOTICES.md).

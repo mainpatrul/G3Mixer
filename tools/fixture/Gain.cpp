@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #include <juce_audio_processors/juce_audio_processors.h>
 using namespace juce;
 struct Gain:AudioProcessor{

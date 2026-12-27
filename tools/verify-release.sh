@@ -13,6 +13,9 @@ for driver in G3Router G3Chat G3Stream; do
     codesign --verify --deep --strict "$hal/$driver.driver"
 done
 test -s "$app/Contents/Resources/G3Mixer.icns"
+for file in LICENSE THIRD_PARTY_NOTICES.md LICENSES/AGPL-3.0-only.txt LICENSES/Rust.txt JUCE/juce_audio_processors/format_types/VST3_SDK/LICENSE.txt; do
+    test -s "$app/Contents/Resources/Licenses/$file"
+done
 test -s "$app/Contents/Resources/DeepFilterNet3_ll_onnx.tar.gz"
 for binary in "$app"/Contents/MacOS/{G3Mixer,g3-host-guard,g3-fx,g3-vst-host} "$app/Contents/Frameworks/libdf.dylib" "$hal"/*.driver/Contents/MacOS/*; do
     lipo "$binary" -verify_arch arm64

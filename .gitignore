@@ -1,6 +1,12 @@
 /*
 !/.gitignore
 !/README.md
+!/LICENSE
+!/LICENSES/
+!/THIRD_PARTY_NOTICES.md
+!/CHANGELOG.md
+!/CONTRIBUTING.md
+!/SECURITY.md
 !/build-ui.sh
 !/assets/
 !/src/

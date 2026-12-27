@@ -25,7 +25,7 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
-	<string>local build</string>
+	<string>© 2026 G3 Mixer contributors · GPLv3 · JUCE host AGPLv3</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>G3 Mixer captures the separate G3 XLR and PC-2 inputs for Stream, Chat and headphone mixes.</string>
 </dict>

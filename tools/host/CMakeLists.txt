@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.22)
+project(G3FX LANGUAGES C CXX OBJCXX)
+set(JUCE_MODULES_ONLY ON CACHE BOOL "")
+add_subdirectory(../../vendor/JUCE juce)
+add_executable(g3-fx main.cpp)
+target_compile_features(g3-fx PRIVATE cxx_std_17)
+target_compile_definitions(g3-fx PRIVATE JUCE_PLUGINHOST_VST3=1 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1)
+target_link_libraries(g3-fx PRIVATE juce::juce_audio_processors)

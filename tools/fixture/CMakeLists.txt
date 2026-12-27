@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.22)
+project(Gain VERSION 1.0 LANGUAGES C CXX OBJCXX)
+add_subdirectory(../../vendor/JUCE juce)
+juce_add_plugin(Gain COMPANY_NAME Local PLUGIN_MANUFACTURER_CODE Gmix PLUGIN_CODE Gtst FORMATS VST3 PRODUCT_NAME Gain)
+target_sources(Gain PRIVATE Gain.cpp)
+target_compile_features(Gain PRIVATE cxx_std_17)
+target_compile_definitions(Gain PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
+target_link_libraries(Gain PRIVATE juce::juce_audio_processors)

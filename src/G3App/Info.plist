@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>G3 Mixer</string>
+	<key>CFBundleExecutable</key>
+	<string>G3Mixer</string>
+	<key>CFBundleIconFile</key>
+	<string>G3Mixer.icns</string>
+	<key>CFBundleIdentifier</key>
+	<string>local.g3.mixer</string>
+	<key>CFBundleName</key>
+	<string>G3 Mixer</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.2</string>
+	<key>CFBundleVersion</key>
+	<string>2</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.4</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>G3 Mixer needs system-audio access to apply the four hardware faders to selected applications.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>local build</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>G3 Mixer captures the separate G3 XLR and PC-2 inputs for Stream, Chat and headphone mixes.</string>
+</dict>
+</plist>

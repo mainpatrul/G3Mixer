@@ -15,6 +15,7 @@ if test -f "$DFSOURCE/target/release/libdf.dylib" && test -f "$DFMODEL"; then
   cp "$DFSOURCE/target/release/libdf.dylib" "$APP/Contents/Frameworks/"
   cp "$DFMODEL" "$APP/Contents/Resources/DeepFilterNet3_ll_onnx.tar.gz"
   cp "$DFSOURCE/LICENSE-MIT" "$DFSOURCE/LICENSE-APACHE" "$APP/Contents/Resources/"
+  install_name_tool -id @rpath/libdf.dylib "$APP/Contents/Frameworks/libdf.dylib"
   codesign --force --sign - "$APP/Contents/Frameworks/libdf.dylib"
 fi
 cp src/G3App/Info.plist "$APP/Contents/Info.plist"

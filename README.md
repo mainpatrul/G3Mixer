@@ -4,7 +4,7 @@
 <h1 align="center">G3 Mixer</h1>
 <p align="center">Неофициальный микшер для Maono G3 на Mac с Apple Silicon</p>
 <p align="center">
-  <a href="CHANGELOG.md"><img src="assets/badges/version.svg" alt="release v0.2.0"></a>
+  <a href="CHANGELOG.md"><img src="assets/badges/version.svg" alt="release v0.2.1"></a>
   <a href="#установка"><img src="assets/badges/macos.svg" alt="macOS 14.4+"></a>
   <a href="#сборка"><img src="assets/badges/chip.svg" alt="Apple Silicon arm64"></a>
   <a href="THIRD_PARTY_NOTICES.md"><img src="assets/badges/license.svg" alt="license GPLv3 + AGPLv3"></a>

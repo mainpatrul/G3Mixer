@@ -23,7 +23,7 @@ for item in items:
     item['BundleOverwriteAction']='upgrade'
 plistlib.dump(items,open(file,'wb'))
 PY
-pkgbuild --root "$root" --install-location / --component-plist "$stage/components.plist" --ownership recommended --identifier local.g3.arena.pkg --version 0.2 build/release/G3Mixer.pkg
+pkgbuild --root "$root" --install-location / --component-plist "$stage/components.plist" --ownership recommended --identifier local.g3.arena.pkg --version "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" build/release/G3Mixer.pkg
 pkgutil --expand-full build/release/G3Mixer.pkg "$stage/inspect"
 for item in Applications/G3Mixer.app Library/Audio/Plug-Ins/HAL/G3{Router,Chat,Stream}.driver; do
     codesign --verify --strict --deep "$stage/inspect/Payload/$item"

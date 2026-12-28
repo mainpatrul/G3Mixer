@@ -24,3 +24,7 @@ This software is based in part on the work of the Independent JPEG Group.
 [Репозиторий G3 Mixer](https://github.com/mainpatrul/G3Mixer) содержит инструкции по сборке. Выбери тег скачанной версии. Ревизии исходников зафиксированы в tools/dependencies.sh, зависимости Rust в tools/DeepFilterNet.lock.
 
 При передаче бинарников предоставь получателям доступ к соответствующим исходникам, включая изменения, зависимости, скрипты сборки и установки. Для скачивания размести их рядом с пакетом с тем же уровнем доступа и без дополнительной платы. Ссылка на закрытый репозиторий не поможет получателю без доступа. Сохрани тексты лицензий и уведомления об авторстве.
+
+## Sparkle 2.11.1
+
+The macOS application embeds the [Sparkle update framework](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.1). Its license and bundled third-party notices are reproduced in [LICENSES/Sparkle.txt](LICENSES/Sparkle.txt).

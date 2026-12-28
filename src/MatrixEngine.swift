@@ -232,6 +232,7 @@ final class MatrixEngine {
     func editor(_ id: UUID) { vst[id]?.edit() }
     private var vstFailure = ""
     var vstStatus: String { ([vstFailure] + vst.values.map { $0.status }).filter { !$0.isEmpty }.joined(separator: " · ") }
+    var aiOverloaded: Bool { ai?.bypassing == true }
     private var ai: DeepFilterProcessor?
     private let micScratch = UnsafeMutablePointer<Float>.allocate(capacity: 16384)
     private let scratch = UnsafeMutablePointer<Float>.allocate(capacity: 3 * 16384)
@@ -272,16 +273,53 @@ final class MatrixEngine {
                 gains = levels(value)
                 targets = gains
                 lock.unlock()
+                update(value)
                 return
             }
         }
         update(value)
     }
+    private var processors = [String:StripProcessor]()
+    private var sendIndex:Int?
+    private var stems = [String:StemWriter]()
+    private var writeFailed = false
+    private var micLevel = UnsafeMutablePointer<Float>.allocate(capacity:8192)
+    private let analyzer = ChannelAnalyzer()
+    func analyze(_ key:String?) { lock.lock(); analyzer.select(key); lock.unlock() }
+    func spectrum() -> [Float] {
+        lock.lock(); let copy = analyzer.snapshot(); lock.unlock()
+        return ChannelAnalyzer.measure(copy)
+    }
+    func startStems(_ parent:URL) throws {
+        guard !inputs.isEmpty, stems.isEmpty else { throw MatrixError.message("WAV: mixer unavailable") }
+        let dir = parent.appendingPathComponent("G3-" + UUID().uuidString.prefix(8))
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false)
+        var next = [String:StemWriter]()
+        let sources = inputs.map { $0.0 }.filter { !$0.hasPrefix("return:") } + ["soundpad"]
+        for (i,key) in sources.enumerated() {
+            let name = key.replacingOccurrences(of:"[^a-zA-Z0-9._-]",with:"_",options:.regularExpression)
+            next[key] = try StemWriter(dir.appendingPathComponent("\(i+1)-\(name.prefix(100)).wav"))
+        }
+        lock.lock(); stems = next; writeFailed = false; lock.unlock()
+    }
+    func stopStems() {
+        lock.lock(); let old = stems; stems = [:]; writeFailed = false; lock.unlock()
+        withExtendedLifetime(old) {}
+    }
+    var stemError:Bool { lock.lock(); defer { lock.unlock() }; return writeFailed }
     func update(_ value: MatrixSettings) {
         let newTargets = levels(value)
         lock.lock()
         defer { lock.unlock() }
         settings = value
+        for (raw,_,_) in inputs {
+            let key = value.source(for:raw)
+            if let opt = value.strips?[key], opt.delay != 0 || opt.ducks || opt.dynamics != Dynamics() {
+                let processor = processors[raw] ?? StripProcessor()
+                processor.configure(opt)
+                processors[raw] = processor
+            } else { processors[raw] = nil }
+        }
         // Resolve mix membership only on edits, outside the real-time render callback.
         targets = newTargets
         dsp.configure(value.dynamics ?? Dynamics())
@@ -331,7 +369,7 @@ final class MatrixEngine {
             guard ins == 1, outs == 1 else { throw MatrixError.message("Неподдерживаемая топология \(name)") }
             if dev == g3 { inputs.append(("mic", inputIndex, 0)); if monitor { outputs.append((value.monitorBus, outputIndex)) } }
             else if name == "G3 Router" { addRouter(inputIndex); routerOutput = outputIndex }
-            else if dev == pc2 { inputs.append(("pc2", inputIndex, 0)) }
+            else if dev == pc2 { sendIndex = outputIndex; inputs.append(("pc2", inputIndex, 0)) }
             else {
                 let bus: MixBus = name == "G3 Chat" ? .chat : .stream
                 outputs.append((bus, outputIndex))
@@ -406,7 +444,8 @@ final class MatrixEngine {
             targets = gains
             peaks = Dictionary(inputs.map { ($0.0, Float(0)) }, uniquingKeysWith: max)
             callbacks = 0; topologyErrors = 0
-            for item in value.inserts ?? [] {
+            update(value)
+            for item in (value.inserts ?? []) + (value.strips?.values.flatMap { $0.effects } ?? []) {
                 let preset = g3ConfigDir.appendingPathComponent("presets/\(value.profile ?? 0)/\(item.id.uuidString).bin")
                 do { vst[item.id] = try VSTWorker(path: item.path, preset: preset) }
                 catch { vstFailure = "Не загружен " + (item.path as NSString).lastPathComponent }
@@ -440,6 +479,10 @@ final class MatrixEngine {
               }) else { topologyErrors += 1; return }
         pitch.configure(settings.voiceSemitones ?? 0)
         for i in 0..<3 { memset(scratch.advanced(by:i*16384),0,frames*8) }
+        let send = monitoring && monitorOutputAllowed ? settings.pc2OutputSource : nil
+        let destination = sendIndex.flatMap { outs[$0].mData?.assumingMemoryBound(to:Float.self) }
+        for writer in stems.values { memset(writer.samples,0,frames*8) }
+        memset(micLevel,0,frames*4)
         for (si, source) in inputs.enumerated() {
             if routerChanging && source.1 == routerIndex { continue }
             let stride = Int(ins[source.1].mNumberChannels)
@@ -459,12 +502,30 @@ final class MatrixEngine {
                     }
                 }
             }
+            let key = settings.source(for:source.0)
+            let processor = processors[source.0]
+            let writer = stems[source.0]
+            let canSend = source.0 != "pc2" && !source.0.hasPrefix("return:")
+            let observe = analyzer.selected == key
+            let isMic = source.0 == "mic"
+            let effects = settings.strips?[key]?.effects ?? []
+            let useChain = !effects.isEmpty && source.0 != "mic"
+            if useChain {
+                for f in 0..<frames {
+                    micScratch[2*f] = p[f*stride]; micScratch[2*f+1] = p[f*stride+1]
+                }
+                for fx in effects where !fx.bypass && fx.wet > 0 {
+                    vst[fx.id]?.submit(micScratch,count:frames*2,wet:fx.wet)
+                }
+            }
+            let sendBus = canSend ? (send == -1 ? (isMic ? MixBus.chat.rawValue : nil) : send) : nil
+            var left:Float = 0, right:Float = 0
             var peak: Float = 0
             var held = heldPeaks[si]
             for f in 0..<frames {
                 var pair: (Float, Float) = (p[f * stride], p[f * stride + 1])
-                if source.0 == "mic", ai != nil || !vst.isEmpty { pair = (micScratch[f * 2], micScratch[f * 2 + 1]) }
-                if source.0 == "mic" {
+                if useChain || (isMic && (ai != nil || !vst.isEmpty)) { pair = (micScratch[f*2],micScratch[f*2+1]) } // processed
+                if isMic {
                     if settings.highPass {
                         for c in 0..<2 {
                             let x = c == 0 ? pair.0 : pair.1
@@ -479,7 +540,12 @@ final class MatrixEngine {
                     pair = dsp.apply(pitch.process(pair))
                 }
                 if !pair.0.isFinite { pair.0 = 0 }; if !pair.1.isFinite { pair.1 = 0 }
+                if let processor { pair = processor.process(pair,mic:micLevel[f]) }
+                if observe { analyzer.push(pair) }
+                if let writer { writer.samples[f*2] = pair.0; writer.samples[f*2+1] = pair.1 }
+                left = max(left,abs(pair.0)); right = max(right,abs(pair.1))
                 let magnitude = max(abs(pair.0),abs(pair.1))
+                if isMic { micLevel[f] = magnitude }
                 peak = max(peak,magnitude)
                 if magnitude >= 0.001 { held = max(magnitude,held * Self.decay) }
                 let ceiling: Float = held >= 0.001 ? 0.7079 / held : 1
@@ -488,16 +554,24 @@ final class MatrixEngine {
                     gains[si][bi] += (targets[si][bi] - gains[si][bi]) * 0.004
                     if abs(targets[si][bi] - gains[si][bi]) < 0.000001 { gains[si][bi] = targets[si][bi] }
                     let gain = gains[si][bi] > 1 ? min(gains[si][bi],ceiling) : gains[si][bi]
+                    if sendBus == bi, let destination {
+                        destination[f*2] += pair.0 * gain
+                        destination[f*2+1] += pair.1 * gain
+                    }
                     scratch[bi * 16384 + f * 2] += pair.0 * gain
                     scratch[bi * 16384 + f * 2 + 1] += pair.1 * gain
                 }
             }
+            let trim = settings.inputLevel(source.0)
+            peaks[key+"·L"] = max(peaks[key+"·L"] ?? 0,left * trim)
+            peaks[key+"·R"] = max(peaks[key+"·R"] ?? 0,right * trim)
             heldPeaks[si] = held
             peaks[source.0] = max(peaks[source.0] ?? 0, peak)
             let channel = settings.source(for:source.0)
             if channel != source.0 { peaks[channel] = max(peaks[channel] ?? 0,peak * settings.inputLevel(source.0)) }
         }
-        var padPeak: Float = 0
+        let padWriter = stems["soundpad"]
+        var padPeak: Float = 0, padLeft:Float = 0, padRight:Float = 0
         let padChannel = settings.source(for:"soundpad")
         let padTrim = settings.inputLevel("soundpad")
         for i in voices.indices where voices[i].position < voices[i].samples.count {
@@ -509,17 +583,37 @@ final class MatrixEngine {
                 if pos == samples.count {
                     if voices[i].mode == "loop" { pos = 0 } else { break }
                 }
+                if let padWriter {
+                    padWriter.samples[f*2] += samples[pos] * (options?.volume ?? 1)
+                    padWriter.samples[f*2+1] += samples[pos+1] * (options?.volume ?? 1)
+                }
+                let padCeiling: Float = 0.7079 / max(0.001,abs(samples[pos]),abs(samples[pos+1]))
                 for bus in MixBus.allCases {
                     if let options, options.buses.count == 3 && !options.buses[bus.rawValue] { continue }
-                    let gain = levels[bus.rawValue] * (options?.volume ?? 1) * padTrim
+                    let requested = levels[bus.rawValue] * (options?.volume ?? 1) * padTrim
+                    let gain = requested > 1 ? min(requested,padCeiling) : requested
+                    if send == bus.rawValue, let destination {
+                        destination[f*2] += samples[pos]*gain
+                        destination[f*2+1] += samples[pos+1]*gain
+                    }
                     scratch[bus.rawValue * 16384 + f * 2] += samples[pos] * gain
                     scratch[bus.rawValue * 16384 + f * 2 + 1] += samples[pos + 1] * gain
                 }
+                padLeft = max(padLeft,abs(samples[pos]) * (options?.volume ?? 1))
+                padRight = max(padRight,abs(samples[pos+1]) * (options?.volume ?? 1))
                 padPeak = max(padPeak,abs(samples[pos]),abs(samples[pos+1]))
                 pos += 2
             }
             voices[i].position = pos == samples.count && voices[i].mode == "loop" ? 0 : pos
         }
+        if send != nil, let destination {
+            for n in 0..<(frames*2) { destination[n] = destination[n].isFinite ? max(-1,min(1,destination[n])) : 0 }
+        }
+        if !writeFailed {
+            for writer in stems.values where !writer.write(frames) { writeFailed = true }
+        }
+        peaks[padChannel+"·L"] = max(peaks[padChannel+"·L"] ?? 0,padLeft * padTrim)
+        peaks[padChannel+"·R"] = max(peaks[padChannel+"·R"] ?? 0,padRight * padTrim)
         if padChannel != "soundpad" { peaks[padChannel] = max(peaks[padChannel] ?? 0,padPeak * padTrim) }
         peaks["soundpad"] = max(peaks["soundpad"] ?? 0,padPeak)
         for bus in MixBus.allCases {
@@ -660,6 +754,7 @@ final class MatrixEngine {
         proc = nil
         finishTake(); endAudition()
         if aggregate != 0 { AudioHardwareDestroyAggregateDevice(aggregate) }; aggregate = 0
+        stopStems(); processors.removeAll(); sendIndex = nil; analyzer.clear()
         taps.forEach { $0.stop() }; taps = []; inputs = []; outputs = []; routerIndex = nil; routerOutput = nil; routerDevice = nil
         lock.lock()
         for i in voices.indices { paused[i] = 0; generations[i] += 1; loading[i] = false; voices[i] = Voice() }
@@ -680,6 +775,7 @@ final class MatrixEngine {
         routerIndex = nil
         inputs = names.enumerated().map { ($0.element, $0.offset, 0) }
         if names == ["router"] { inputs = []; addRouter(0) }
+        sendIndex = 3; update(value)
         outputs = MixBus.allCases.map { ($0, $0.rawValue) }
         heldPeaks = Array(repeating:0,count:inputs.count)
         gains = levels(value); targets = gains
@@ -704,5 +800,24 @@ final class MatrixEngine {
         return outs.map { Array(UnsafeBufferPointer(start: $0.mData!.assumingMemoryBound(to: Float.self), count: count)) }
     }
     #endif
-    deinit { stop(); scratch.deallocate(); micScratch.deallocate() }
+    deinit { stop(); micLevel.deallocate(); scratch.deallocate(); micScratch.deallocate() }
+}
+
+// One writer per input. The audio callback only enqueues preallocated blocks.
+private final class StemWriter {
+    private var file: ExtAudioFileRef?
+    let samples = UnsafeMutablePointer<Float>.allocate(capacity:16384)
+    init(_ url:URL) throws {
+        var format = AudioStreamBasicDescription(mSampleRate:48000,mFormatID:kAudioFormatLinearPCM,
+            mFormatFlags:kAudioFormatFlagsNativeFloatPacked,mBytesPerPacket:8,mFramesPerPacket:1,
+            mBytesPerFrame:8,mChannelsPerFrame:2,mBitsPerChannel:32,mReserved:0)
+        guard ExtAudioFileCreateWithURL(url as CFURL,kAudioFileWAVEType,&format,nil,0,&file) == noErr,
+              let file, ExtAudioFileWriteAsync(file,0,nil) == noErr else { throw MatrixError.message("WAV: " + url.lastPathComponent) }
+    }
+    func write(_ frames:Int) -> Bool {
+        guard let file else { return false }
+        var list = AudioBufferList(mNumberBuffers:1,mBuffers:AudioBuffer(mNumberChannels:2,mDataByteSize:UInt32(frames*8),mData:samples))
+        return ExtAudioFileWriteAsync(file,UInt32(frames),&list) == noErr
+    }
+    deinit { if let file { ExtAudioFileDispose(file) }; samples.deallocate() }
 }

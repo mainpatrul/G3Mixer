@@ -15,9 +15,23 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.1</string>
+	<string>0.3.0</string>
 	<key>CFBundleVersion</key>
-	<string>3</string>
+	<string>8</string>
+    <key>SUFeedURL</key>
+    <string>https://github.com/mainpatrul/G3Mixer/releases/latest/download/appcast.xml</string>
+    <key>SUPublicEDKey</key>
+    <string>E0vy3FNdSZPsNhxoiM0FRCc9TMKp61ekqn7du09Ph/Q=</string>
+    <key>SURequireSignedFeed</key>
+    <true/>
+    <key>SUVerifyUpdateBeforeExtraction</key>
+    <true/>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>
+    <key>SUAllowsAutomaticUpdates</key>
+    <false/>
+    <key>SUSendProfileInfo</key>
+    <false/>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.4</string>
 	<key>NSAudioCaptureUsageDescription</key>

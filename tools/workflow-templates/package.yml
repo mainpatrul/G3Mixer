@@ -1,0 +1,30 @@
+name: macOS package
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: macos-26
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          test "$(uname -m)" = arm64
+          for dep in cmake ninja cargo; do
+            command -v "$dep" || brew install "${dep/cargo/rust}"
+          done
+      - run: zsh tools/build-release.sh
+      - run: |
+          zsh tools/test-matrix.sh
+          zsh tools/test-router.sh
+          zsh tools/test-controls.sh
+          python3 tools/test-host-guard.py
+          python3 tools/test-vst.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: G3Mixer-arm64
+          path: build/release/G3Mixer.pkg
+          if-no-files-found: error

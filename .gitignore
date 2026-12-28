@@ -1,6 +1,7 @@
 /*
 !/.gitignore
 !/README.md
+!/ARENA_PARITY.md
 !/LICENSE
 !/LICENSES/
 !/THIRD_PARTY_NOTICES.md
@@ -22,3 +23,7 @@ __pycache__/
 tools/g3in
 tools/g3-listen
 tools/hid-dump
+
+!/.github/
+!/docs/
+!/README.en.md

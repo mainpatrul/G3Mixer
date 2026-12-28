@@ -14,7 +14,7 @@ extension MixerShortcut {
             label += symbol
         }
         guard flags & UInt32(controlKey|optionKey|cmdKey) != 0 else { return nil }
-        let special: [UInt16:String] = [36:"↩",49:"Пробел",48:"⇥",51:"⌫",123:"←",124:"→",125:"↓",126:"↑"]
+        let special: [UInt16:String] = [36:"↩",49:g3Text("Пробел","Space"),48:"⇥",51:"⌫",123:"←",124:"→",125:"↓",126:"↑"]
         let name = special[event.keyCode] ?? event.charactersIgnoringModifiers?.uppercased() ?? ""
         guard !name.isEmpty else { return nil }
         self.init(code:UInt32(event.keyCode),flags:flags,label:label+name)
@@ -22,13 +22,96 @@ extension MixerShortcut {
 }
 
 final class ArenaController: ObservableObject {
+    let updates = ReleaseCheck()
+    @Published var frequencies:[Float] = []
+    @Published var warnings:[String] = []
+    @Published var notice = ""
+    @Published var learning = false
+    @Published var learned = UserDefaults.standard.integer(forKey:"g3.encoderButton")
+    private var learner = EncoderLearner()
+    private var lightingCycle = 0
+    private var noticeToken = 0
+    private func notify(_ text:String) {
+        noticeToken += 1
+        let token = noticeToken
+        notice = text
+        DispatchQueue.main.asyncAfter(deadline:.now()+4) { [weak self] in
+            if self?.noticeToken == token { self?.notice = "" }
+        }
+    }
+    func learnButton(_ on:Bool) {
+        learning = on; learner = EncoderLearner()
+        learned = 0
+        UserDefaults.standard.removeObject(forKey:"g3.encoderButton")
+    }
+    func focusSpectrum(_ key:String?) { queue.async { self.engine.analyze(key) } }
+    func restoreCheckpoint() {
+        guard !running, !busy, !awaitingDevice, importing.isEmpty else { return }
+        let url = MatrixSettings.profileURL(settings.profile ?? 0)
+        guard var prior = MatrixSettings.readSnapshot(MatrixSettings.previous(url)) else {
+            notify(g3Text("Резервная копия пока не создана","No backup available yet")); return
+        }
+        prior.migrateTabs(); prior.pc2OutputSource = nil
+        settings = prior; bindKeys(); commit()
+        notify(g3Text("Профиль восстановлен","Profile restored"))
+    }
+    @Published var profileNote = ""
+    func exchangeProfile(url:URL, importingFile:Bool, plugins:[String]) {
+        guard !running, !busy, !awaitingDevice, importing.isEmpty else { return }
+        busy = true
+        exchangingProfile = true
+        profileNote = ""
+        let original = settings
+        libraryQueue.async {
+            let result = Result { () throws -> MatrixSettings? in
+                let backup = try ProfileArchive.pack(original,root:g3ConfigDir)
+                if !importingFile {
+                    try backup.write(to:url,options:.atomic)
+                    return nil
+                }
+                let meta = try url.resourceValues(forKeys:[.fileSizeKey,.isRegularFileKey])
+                guard meta.isRegularFile == true, let size = meta.fileSize, size <= ProfileArchive.limit else {
+                    throw MatrixError.message("Invalid profile or file exceeds 192 MiB")
+                }
+                let dir = g3ConfigDir.appendingPathComponent("ProfileBackups")
+                try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+                try backup.write(to:dir.appendingPathComponent(UUID().uuidString+".g3profile"),options:.atomic)
+                return try ProfileArchive.unpack(Data(contentsOf:url),into:original.profile ?? 0,installed:plugins,root:g3ConfigDir)
+            }
+            DispatchQueue.main.async {
+                self.busy = false
+                self.exchangingProfile = false
+                switch result {
+                case let .success(next):
+                    if let next {
+                        self.settings = next
+                        self.recordingKey = nil
+                        self.bindKeys()
+                        self.commit()
+                        self.lastAppScan = -10
+                        self.refresh()
+                        self.profileNote = g3Text("Профиль загружен. Копия сохранена в ~/.config/g3d/ProfileBackups","Profile loaded. Backup in ~/.config/g3d/ProfileBackups")
+                    } else { self.profileNote = g3Text("Профиль сохранён","Profile saved") }
+                case let .failure(error): self.profileNote = String(describing:error)
+                }
+            }
+        }
+    }
     @Published var settings = MatrixSettings.load()
     var bus: MixBus { settings.monitorBus }
-    @Published var running = false
-    @Published var status = "Микшер остановлен"
+    @Published var running = false {
+        didSet {
+            if !running && oldValue {
+                peaks = [:]
+                aiOverloaded = false
+                pluginStatus = ""
+            }
+        }
+    }
+    @Published var status = g3Text("Микшер остановлен","Mixer stopped")
     @Published var peaks: [String: Float] = [:]
     var slots: [String] { settings.layout(bus) }
-    private(set) var icons: [String:NSImage] = [:]
+    fileprivate(set) var icons: [String:NSImage] = [:]
     private func cacheIcon(_ id: String, path: String? = nil) {
         guard icons[id] == nil, let file = path ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier:id)?.path else { return }
         let icon = NSWorkspace.shared.icon(forFile:file)
@@ -51,6 +134,28 @@ final class ArenaController: ObservableObject {
     private var desiredDisplay: [(UInt16, UInt16)] = []
     @Published var pluginStatus = ""
     @Published var displayWarning = ""
+    @Published var capturing = false
+    @Published var rules = UserDefaults.standard.dictionary(forKey:"g3.rules") as? [String:Int] ?? [:] {
+        didSet { UserDefaults.standard.set(rules,forKey:"g3.rules") }
+    }
+    private var reactive = false
+    private var energy:Double = 0
+    func toggleStems() {
+        if capturing {
+            queue.async { self.engine.stopStems() }
+            capturing = false
+            return
+        }
+        let picker = NSOpenPanel()
+        picker.canChooseFiles = false; picker.canChooseDirectories = true
+        picker.prompt = g3Text("Записать все входы, включая заглушённые","Record all inputs including muted")
+        guard picker.runModal() == .OK, let url = picker.url, running, !busy else { return }
+        capturing = true
+        queue.async {
+            do { try self.engine.startStems(url) }
+            catch { DispatchQueue.main.async { self.capturing = false; self.displayWarning = String(describing:error) } }
+        }
+    }
     private var brightness: Int?
     private var breathing = false
     private var padDisplay: [(UInt16,UInt16)] = []
@@ -105,7 +210,7 @@ final class ArenaController: ObservableObject {
         change(&option)
         var options = settings.padOptions ?? [:]
         if option.key != 0 && (0..<4).contains(where: { $0 != i && pad($0).key == option.key }) {
-            hotkeyError = "Сочетание уже назначено другому пэду"
+            hotkeyError = g3Text("Сочетание уже назначено другому пэду","Another pad uses this shortcut")
             return
         }
         options[i] = option
@@ -117,7 +222,7 @@ final class ArenaController: ObservableObject {
     @Published var recordingKey: Int?
     private var keyMonitor: Any?
     private var down = Set<Int>()
-    static let actions = ["P1","P2","P3","P4","Остановить все звуки","Mute · Стрим","Mute · Чат","Mute · Наушники","Стрим −5%","Стрим +5%","Чат −5%","Чат +5%","Наушники −5%","Наушники +5%","Показать или скрыть окно","Обход VST3"]
+    static var actions: [String] { ["P1","P2","P3","P4",g3Text("Остановить все звуки","Stop all sounds"),g3Text("Mute · Стрим","Mute · Stream"),g3Text("Mute · Чат","Mute · Chat"),g3Text("Mute · Наушники","Mute · Headphones"),g3Text("Стрим −5%","Stream −5%"),g3Text("Стрим +5%","Stream +5%"),g3Text("Чат −5%","Chat −5%"),g3Text("Чат +5%","Chat +5%"),g3Text("Наушники −5%","Headphones −5%"),g3Text("Наушники +5%","Headphones +5%"),g3Text("Показать или скрыть окно","Show or hide window"),g3Text("Обход VST3","Bypass VST3")] }
     func shortcut(_ i: Int) -> MixerShortcut? {
         if let keys = settings.shortcuts { return keys[i] }
         let digits = [18,19,20,21,23,22,26,28,25]
@@ -127,7 +232,7 @@ final class ArenaController: ObservableObject {
     func assignShortcut(_ i:Int, _ key:MixerShortcut?) {
         var map = Dictionary(uniqueKeysWithValues:Self.actions.indices.compactMap { n in shortcut(n).map { (n,$0) } })
         if let key, map.contains(where:{ $0.key != i && $0.value.matches(key) }) {
-            hotkeyError = "Сочетание уже занято в микшере"
+            hotkeyError = g3Text("Сочетание уже занято в микшере","Shortcut already assigned")
             return
         }
         let old = settings.shortcuts
@@ -174,7 +279,7 @@ final class ArenaController: ObservableObject {
         if let i = recordingKey {
             guard pressed, !event.isARepeat else { return nil }
             if event.keyCode == 53 { recordingKey = nil; bindKeys(); return nil }
-            guard let key = MixerShortcut(event) else { hotkeyError = "Нажми ⌘, ⌥ или ⌃ вместе с клавишей"; return nil }
+            guard let key = MixerShortcut(event) else { hotkeyError = g3Text("Нажми ⌘, ⌥ или ⌃ вместе с клавишей","Press ⌘, ⌥ or ⌃ with another key"); return nil }
             assignShortcut(i,key)
             return nil
         }
@@ -242,11 +347,11 @@ final class ArenaController: ObservableObject {
             guard let key = shortcut(i) else { continue }
             var ref: EventHotKeyRef?
             if RegisterEventHotKey(key.code,key.flags,EventHotKeyID(signature:0x47335044,id:UInt32(i)),GetApplicationEventTarget(),0,&ref) == noErr, let ref { hotkeys.append(ref) }
-            else { hotkeyError = "macOS не зарегистрировала " + key.label }
+            else { hotkeyError = g3Text("macOS не зарегистрировала ","macOS could not register ") + key.label }
         }
     }
     func switchProfile(_ index: Int) {
-        guard importing.isEmpty, !busy, !awaitingDevice, index != (settings.profile ?? 0) else { return }
+        guard !capturing, importing.isEmpty, !busy, !awaitingDevice, index != (settings.profile ?? 0) else { return }
         let existed = FileManager.default.fileExists(atPath: MatrixSettings.profileURL(index).path)
         settings.save()
         var next = existed ? MatrixSettings.load(index) : settings
@@ -256,6 +361,8 @@ final class ArenaController: ObservableObject {
         recordingKey = nil
         discardTake()
         settings = next
+        profileNote = ""
+        lastAppScan = -10
         bindKeys()
         select(.headphone)
         refresh()
@@ -283,12 +390,12 @@ final class ArenaController: ObservableObject {
         guard connected, hostActive, running, !updatingControl, !busy,
               (address == 0x2058 && (0...1).contains(value)) || (address == 0x205e && (0...2).contains(value)) else { return }
         updatingControl = true
-        controlMessage = "Ожидаю ответ G3…"
+        controlMessage = g3Text("Ожидаю ответ G3…","Waiting for G3…")
         controlCycle += 1
         let token = controlCycle
         queue.async {
             do {
-                guard let host = self.host else { throw MatrixError.message("G3 отключена") }
+                guard let host = self.host else { throw MatrixError.message(g3Text("G3 отключена","G3 disconnected")) }
                 try host.control(address,UInt16(value))
                 DispatchQueue.main.async {
                     guard self.controlCycle == token else { return }
@@ -298,7 +405,7 @@ final class ArenaController: ObservableObject {
                         guard self.controlCycle == token, self.pendingControl != nil else { return }
                         self.pendingControl = nil
                         self.updatingControl = false
-                        self.controlMessage = "Команда принята, но G3 не вернула состояние."
+                        self.controlMessage = g3Text("Команда принята, но G3 не вернула состояние.","Command accepted but G3 did not report its state.")
                         if address == 0x2058 { self.hardwareMonitor = nil } else { self.hardwareNoise = nil }
                     }
                 }
@@ -324,21 +431,45 @@ final class ArenaController: ObservableObject {
     private var asleep = false
     private var recoveryID = 0
     private var wantsMixer = false
+    @Published var encoderValue: Int?
+    @Published var deviceNames = Set<String>()
+    @Published var aiOverloaded = false
+    private var readingMeters = false
+    private var checkingAudio = false
+    @Published private(set) var exchangingProfile = false
+    private var lastAppScan = -10.0
+    private var lastRecovery = -100.0
     private func readHardware() {
         physical = Array(repeating:nil,count:4)
+        encoderValue = nil
         firmware = ""
         deviceLights.removeAll()
         hardwareMonitor = nil
         hardwareNoise = nil
         controlCycle += 1; pendingControl = nil; updatingControl = false; controlMessage = ""
         let detected = !connected && hid.isConnected
+        if connected != hid.isConnected {
+            learner = EncoderLearner(); learning = false
+            notify(hid.isConnected ? g3Text("G3 обнаружена","G3 detected") : g3Text("G3 отключена","G3 disconnected"))
+        }
         connected = hid.isConnected
         if !connected {
             offerConnection = false
         } else if detected && !asleep && !running && !wantsMixer && !awaitingDevice {
             offerConnection = true
         }
-        if connected && !asleep { hid.requestVersion(); hid.requestState() }
+        lightingCycle += 1
+        if connected && !asleep {
+            hid.requestVersion(); hid.requestState()
+            let generation = lightingCycle
+            DispatchQueue.main.asyncAfter(deadline:.now()+1.9) { [weak self] in
+                guard let self, self.lightingCycle == generation, self.connected, !self.asleep,
+                      !self.running, !self.busy, UserDefaults.standard.bool(forKey:"g3.syncLights"),
+                      !self.deviceLights.isEmpty else { return }
+                self.settings.importLighting(self.deviceLights)
+                self.commit()
+            }
+        }
     }
     private func suspendMixer() {
         recoveryID += 1
@@ -351,7 +482,7 @@ final class ArenaController: ObservableObject {
             let warning = self.stopConfigured()
             DispatchQueue.main.async {
                 self.running = false; self.busy = false; self.hostActive = false
-                self.status = warning ?? "Ожидаю подключения G3…"
+                self.status = warning ?? g3Text("Ожидаю подключения G3…","Waiting for G3…")
             }
         }
     }
@@ -372,22 +503,31 @@ final class ArenaController: ObservableObject {
             if self.retries < 30 {
                 DispatchQueue.main.asyncAfter(deadline:.now()+1) { retry() }
             } else if !self.busy {
-                self.status = "G3 не готова. Ожидаю повторного подключения."
+                self.status = g3Text("G3 не готова. Ожидаю повторного подключения.","G3 is not ready. Waiting for reconnection.")
             }
         }
         DispatchQueue.main.asyncAfter(deadline:.now()+0.85) { retry() }
+    }
+    private func audioFailure(_ reason: String, cycle: Int) {
+        guard cycle == recoveryID, running, !busy else { return }
+        running = false
+        hostActive = false
+        status = reason
+        guard wantsMixer, !asleep else { return }
+        awaitingDevice = true
+        wakeNow()
     }
     func cancelRecovery() {
         recoveryID += 1
         wantsMixer = false
         awaitingDevice = false
-        status = "Автозапуск отменён"
+        status = g3Text("Автозапуск отменён","Automatic reconnect cancelled")
     }
     private func refreshDisplay() {
         let state = settings.displayState(bus)
-        let brightness = settings.brightness, breathing = settings.breathing == true
+        let brightness = settings.brightness, breathing = settings.breathing == true, reactive = settings.reactive == true
         let pads = settings.padLights(playing:0)
-        queue.async { self.padDisplay = pads; self.desiredDisplay = state; self.brightness = brightness; self.breathing = breathing }
+        queue.async { self.padDisplay = pads; self.desiredDisplay = state; self.brightness = brightness; self.breathing = breathing; self.reactive = reactive }
     }
     private var heartbeatTimer: DispatchSourceTimer?
     private var heartbeatCallbacks = 0
@@ -400,7 +540,7 @@ final class ArenaController: ObservableObject {
     private var backendHostEnabled = false
     private func audioFingerprint(_ value: MatrixSettings) -> String {
         let endpoints = matrixDevices().compactMap { device -> String? in
-            guard let name = g3deviceName(device), ["G3 Chat","G3 Stream"].contains(name) else { return nil }
+            guard let name = g3deviceName(device), (["G3","G3 PC-2","G3 Chat","G3 Stream"].contains(name) || (value.useRouter == true && name == "G3 Router")) else { return nil }
             return name + String(device)
         }.sorted().joined(separator:",") + "|"
         if value.useRouter == true { return endpoints + "router" }
@@ -414,12 +554,12 @@ final class ArenaController: ObservableObject {
         engine.allowMonitorOutput(false)
         var warning: String?
         if let host {
-            if breathing, let brightness { try? host.syncNext([(0x2023,UInt16(clamping:brightness))]) }
-            do { try host.restore() } catch { warning = "Возврат direct path не подтверждён: \(error)" }
+            if breathing || reactive, let brightness { try? host.syncNext([(0x2023,UInt16(clamping:brightness))]) }
+            do { try host.restore() } catch { warning = g3Text("Возврат direct path не подтверждён: \(error)","Direct monitoring restore unconfirmed · \(error)") }
         }
         host = nil; backendHostEnabled = false
         engine.stop()
-        DispatchQueue.main.async { self.recordingTake = false; self.playingTake = false }
+        DispatchQueue.main.async { self.capturing = false; self.recordingTake = false; self.playingTake = false }
         return warning
     }
     private func startConfigured(_ value: MatrixSettings) throws {
@@ -434,7 +574,7 @@ final class ArenaController: ObservableObject {
                 if stats.0 >= 3 && stats.1 == 0 { healthy = true; break }
                 Thread.sleep(forTimeInterval: 0.02)
             }
-            guard healthy else { throw MatrixError.message("Нет стабильных PCM callbacks; direct path не переключён") }
+            guard healthy else { throw MatrixError.message(g3Text("Нет стабильных PCM callbacks; direct path не переключён","Unstable PCM stream. Direct monitoring unchanged.")) }
             let client = try G3HostClient()
             host = client
             try client.enter()
@@ -445,8 +585,50 @@ final class ArenaController: ObservableObject {
         } catch { _ = stopConfigured(); throw error }
     }
 
+    func rescanHardware() {
+        guard !busy, !asleep else { return }
+        refresh()
+        readHardware()
+    }
+    func applyPositions() {
+        guard !busy, !awaitingDevice else { return }
+        let targets = slots
+        for (i,v) in physical.enumerated() {
+            guard let v, !targets[i].isEmpty else { continue }
+            settings.editRoute(settings.source(for:targets[i]),bus) { $0.level = Float(v)/100 }
+        }
+        commit()
+    }
     func setup() {
         guard !started else { return }; started = true
+        observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didLaunchApplicationNotification,object:nil,queue:.main) { [weak self] note in
+            guard let self, !self.capturing, !self.recordingTake, !self.asleep,
+                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  let id = app.bundleIdentifier, let profile = self.rules[id], (0...2).contains(profile) else { return }
+            self.switchProfile(profile)
+        })
+        #if !STUDIO_PREVIEW
+        let defaults = UserDefaults.standard
+        if defaults.bool(forKey:"g3.wasActive") {
+            defaults.removeObject(forKey:"g3.wasActive")
+            settings.pc2OutputSource = nil
+            status = g3Text("Прошлый сеанс прерван. Проверь выходы и подключись снова.","Session interrupted. Check outputs before reconnecting.")
+        }
+        #endif
+        updates.check(automatic:true)
+        hid.onCandidate = { [weak self] address,value in
+            guard let self, self.connected, !self.asleep else { return }
+            if self.learning {
+                if self.learner.accept(address,value) {
+                    self.learned = Int(address); self.learning = false
+                    UserDefaults.standard.set(Int(address),forKey:"g3.encoderButton")
+                }
+            } else if self.running, !self.busy, Int(address) == self.learned,
+                      self.learner.released(address,value), let n = self.settings.encoderBus,
+                      let selected = n == -1 ? self.bus : MixBus(rawValue:n) {
+                self.master(selected) { $0.muted.toggle() }
+            }
+        }
         refresh()
         hid.onEvent = { [weak self] event in self?.handle(event) }
         hid.onVersion = { [weak self] value in self?.firmware = value }
@@ -457,6 +639,11 @@ final class ArenaController: ObservableObject {
                 // Seed the baseline on connection. Later changes recover missed USB gestures.
                 if self.physical[i] == nil || self.awaitingDevice {
                     self.physical[i] = value
+                    if self.running && self.settings.followPhysical == true && !self.awaitingDevice && !self.busy && !self.slots[i].isEmpty {
+                        let source = self.settings.source(for:self.slots[i])
+                        self.settings.editRoute(source,self.bus) { $0.level = Float(value)/100 }
+                        self.commit(deferSave:true)
+                    }
                 } else if self.physical[i] != value {
                     self.handle(.fader(index:i+1,value:value))
                 }
@@ -467,7 +654,7 @@ final class ArenaController: ObservableObject {
                 if let (expected,wanted) = self.pendingControl, expected == address {
                     self.updatingControl = false
                     self.pendingControl = nil
-                    self.controlMessage = value == wanted ? "" : "G3 вернула другое значение. Показано состояние устройства."
+                    self.controlMessage = value == wanted ? "" : g3Text("G3 вернула другое значение. Показано состояние устройства.","G3 reported a different value. Showing device state.")
                 }
             }
         }
@@ -481,15 +668,26 @@ final class ArenaController: ObservableObject {
         positionTimer = poll
         RunLoop.main.add(poll, forMode:.common)
         bindKeys()
-        let meter = Timer(timeInterval: 0.065, repeats: true) { [weak self] _ in
-            guard let self, self.running else { return }
+        let meter = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            guard let self, self.running, !self.readingMeters else { return }
+            self.readingMeters = true
             self.queue.async {
                 let peaks = self.engine.stats().2
+                let spectrum = self.engine.spectrum()
+                self.energy = max(self.energy*0.86,min(1,Double(peaks["busHeadphone"] ?? 0).squareRoot()*1.7))
+                if self.engine.stemError {
+                    DispatchQueue.main.async {
+                        if self.capturing { self.toggleStems(); self.displayWarning = g3Text("Ошибка записи WAV","WAV write error") }
+                    }
+                }
                 let active = self.engine.playingPads()
                 let progress = self.engine.padProgress()
                 let take = self.engine.takeStatus()
                 DispatchQueue.main.async {
-                    self.peaks = peaks
+                    self.readingMeters = false
+                    guard self.running else { return }
+                    if self.frequencies != spectrum { self.frequencies = spectrum }
+                    if self.peaks != peaks { self.peaks = peaks }
                     if self.recordingTake != take.recording { self.recordingTake = take.recording }
                     if self.playingTake != take.playing {
                         self.playingTake = take.playing
@@ -513,7 +711,10 @@ final class ArenaController: ObservableObject {
             do { try self.host?.heartbeat() }
             catch {
                 let warning = self.stopConfigured()
-                DispatchQueue.main.async { self.running = false; self.hostActive = false; self.status = warning ?? String(describing: error) }
+                DispatchQueue.main.async {
+                    guard self.running && !self.busy else { return }
+                    self.audioFailure(warning ?? String(describing:error),cycle:self.recoveryID)
+                }
             }
         }
         heartbeat.resume(); heartbeatTimer = heartbeat
@@ -535,7 +736,7 @@ final class ArenaController: ObservableObject {
             state += self.desiredDisplay
             if let level = self.brightness {
                 let t = ProcessInfo.processInfo.systemUptime
-                let scale = self.breathing ? 0.62 + 0.38 * sin(t*1.57) : 1
+                let scale = self.reactive ? 0.1 + 0.9*self.energy : self.breathing ? 0.62 + 0.38 * sin(t*1.57) : 1
                 state.append((0x2023, UInt16(Double(min(100,max(0,level)))*scale)))
             }
             do { try self.host?.syncNext(state) }
@@ -547,35 +748,49 @@ final class ArenaController: ObservableObject {
             self.refresh()
             if self.awaitingDevice && self.retries >= 30 && !self.busy && !self.asleep &&
                 self.settings.canResume(connected:self.hid.isConnected, devices:Set(matrixDevices().compactMap(g3deviceName))) {
-                self.status = "Устройства готовы. Отмени ожидание и нажми «Подключить» для повтора."
+                if self.wantsMixer && ProcessInfo.processInfo.systemUptime-self.lastRecovery >= 30 {
+                    self.lastRecovery = ProcessInfo.processInfo.systemUptime
+                    self.start(recovering:true)
+                }
             }
-            let shouldRun = self.running && !self.asleep
+            guard !self.checkingAudio, self.running, !self.asleep, !self.busy else { return }
+            self.checkingAudio = true
+            let cycle = self.recoveryID
             let current = self.settings
             self.queue.async {
-                if shouldRun {
-                    let signature = self.audioFingerprint(current)
-                    if signature != self.fingerprint || !self.engine.refreshTapClients() {
-                        do { try self.startConfigured(current); self.fingerprint = signature; self.lastCallbacks = 0; self.stalls = 0 }
-                        catch { _ = self.stopConfigured(); DispatchQueue.main.async { self.running = false; self.hostActive = false; self.busy = false; self.status = String(describing: error) }; return }
+                defer { DispatchQueue.main.async { self.checkingAudio = false } }
+                guard self.backendHostEnabled else { return }
+                let signature = self.audioFingerprint(current)
+                if signature != self.fingerprint || !self.engine.refreshTapClients() {
+                    do {
+                        try self.startConfigured(current)
+                        self.fingerprint = signature
+                        self.lastCallbacks = 0
+                        self.stalls = 0
+                    } catch {
+                        _ = self.stopConfigured()
+                        DispatchQueue.main.async { self.audioFailure(String(describing:error),cycle:cycle) }
+                        return
                     }
                 }
                 let stats = self.engine.renderHealth()
                 let plugin = self.engine.vstStatus
-                DispatchQueue.main.async { self.pluginStatus = plugin }
-                if shouldRun {
-                    self.stalls = stats.0 == self.lastCallbacks ? self.stalls + 1 : 0
-                    self.lastCallbacks = stats.0
-                    if self.stalls >= 2 || !self.engine.isAlive || stats.1 > 0 {
-                        let warning = self.stopConfigured()
-                        DispatchQueue.main.async { self.running = false; self.hostActive = false; self.status = warning ?? "Аудиопоток остановлен. Проверь подключение G3 и нажми «Подключить»." }
-                        return
+                let bypass = self.engine.aiOverloaded
+                self.stalls = stats.0 == self.lastCallbacks ? self.stalls + 1 : 0
+                self.lastCallbacks = stats.0
+                if self.stalls >= 2 || !self.engine.isAlive || stats.1 > 0 {
+                    let warning = self.stopConfigured()
+                    DispatchQueue.main.async {
+                        self.audioFailure(warning ?? g3Text("Аудиопоток остановлен","Audio stream stopped"),cycle:cycle)
                     }
+                    return
                 }
                 DispatchQueue.main.async {
-                    if !self.running { self.peaks = [:] }
-                    if self.running {
-                        self.status = "Кнопка Mode меняет активный микс."
-                    }
+                    guard cycle == self.recoveryID, self.running else { return }
+                    if self.pluginStatus != plugin { self.pluginStatus = plugin }
+                    if self.aiOverloaded != bypass { self.aiOverloaded = bypass }
+                    let message = g3Text("Кнопка Mode меняет активный микс.","Press Mode to switch mixes.")
+                    if self.status != message { self.status = message }
                 }
             }
         }
@@ -598,12 +813,29 @@ final class ArenaController: ObservableObject {
         #endif
     }
     private func refresh() {
-        let ready = FileManager.default.fileExists(atPath: aiLibrary)
+        let ready = FileManager.default.fileExists(atPath: aiLibrary) && FileManager.default.fileExists(atPath:aiModel)
         if aiReady != ready { aiReady = ready }
-        let names = matrixDevices().compactMap(g3deviceName)
+        let devices = matrixDevices()
+        let names = devices.compactMap(g3deviceName)
+        var issues = [String]()
+        for name in ["G3","G3 PC-2","G3 Stream","G3 Chat","G3 Router"] {
+            let ids = devices.filter { g3deviceName($0) == name }
+            if ids.count > 1 { issues.append(name + g3Text(" · дубликат устройства"," · duplicate device")) }
+            if let id = ids.first, let rate = g3getF64(id,kAudioDevicePropertyNominalSampleRate), rate != 48000 {
+                issues.append(name + " · " + String(Int(rate)) + " Hz → 48000 Hz")
+            }
+        }
+        if let output = g3defaultOutputDevice().flatMap(g3deviceName), ["G3 Chat","G3 Stream"].contains(output) {
+            issues.append(output + g3Text(" выбран системным выходом. Возможна петля."," is the default output. Possible loop."))
+        }
+        if warnings != issues { warnings = issues }
+        if Set(names) != deviceNames { deviceNames = Set(names) }
         if routerInstalled != names.contains("G3 Router") { routerInstalled = names.contains("G3 Router") }
-        let endpoints = ["G3 Stream", "G3 Chat"].map { "\($0): \(names.contains($0) ? "есть" : "не установлен")" }.joined(separator: " · ")
+        let endpoints = ["G3 Stream", "G3 Chat"].map { "\($0): \(names.contains($0) ? g3Text("есть","ready") : g3Text("не установлен","missing"))" }.joined(separator: " · ")
         if self.endpoints != endpoints { self.endpoints = endpoints }
+        let now = ProcessInfo.processInfo.systemUptime
+        if now-lastAppScan < 2 && !available.isEmpty { return }
+        lastAppScan = now
         var available = [PickerApp(id: "", name: "—"), PickerApp(id: "mic", name: "XLR / G3"), PickerApp(id: "pc2", name: "PC-2"), PickerApp(id: "soundpad", name: "SoundPad")]
         available += MatrixSettings.channels.map { PickerApp(id: $0, name: String($0.dropFirst(4))) }
         var seen = Set(available.map(\.id))
@@ -618,7 +850,10 @@ final class ArenaController: ObservableObject {
             let name = url?.deletingPathExtension().lastPathComponent ?? g3targetName(id)
             available.append(PickerApp(id:id,name:name))
         }
-        if self.available != available { self.available = available }
+        if self.available != available {
+            self.available = available
+            icons = icons.filter { seen.contains($0.key) }
+        }
     }
     func start(recovering: Bool = false) {
         guard !running, !busy, !asleep else { return }
@@ -626,38 +861,44 @@ final class ArenaController: ObservableObject {
         if !recovering { recoveryID += 1; awaitingDevice = false; wantsMixer = true }
         if settings.useRouter == true && !routerInstalled && !recovering {
             cancelRecovery()
-            status = "Установи G3 Router или отключи его в «Приложениях»"
+            status = g3Text("Установи G3 Router или отключи его в «Приложениях»","Install G3 Router or turn it off in Apps")
             return
         }
         if !recovering && !settings.canResume(connected:hid.isConnected,devices:Set(matrixDevices().compactMap(g3deviceName))) {
             wantsMixer = true
             awaitingDevice = true
-            status = "Ожидаю подключения G3 и аудиоустройств…"
+            status = g3Text("Ожидаю подключения G3 и аудиоустройств…","Waiting for G3 and audio devices…")
             wakeNow()
             return
         }
         let cycle = recoveryID
-        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+        let permission = AVCaptureDevice.authorizationStatus(for:.audio)
+        if permission == .denied || permission == .restricted {
+            cancelRecovery()
+            status = g3Text("Разреши доступ к микрофону в настройках macOS","Allow microphone access in macOS settings")
+            return
+        }
+        if permission == .notDetermined {
             awaitingDevice = false
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
                 DispatchQueue.main.async {
                     guard let self, self.recoveryID == cycle else { return }
                     if granted { self.start(recovering:recovering) }
-                    else { self.cancelRecovery(); self.status = "Нужен доступ к микрофону для G3/PC-2" }
+                    else { self.cancelRecovery(); self.status = g3Text("Нужен доступ к микрофону для G3/PC-2","G3 and PC-2 need microphone access") }
                 }
             }
             return
         }
         if settings.useRouter == true && !settings.routerFits {
             cancelRecovery()
-            status = "Нет свободной стереопары G3 Router. Объедини приложения в группу."
+            status = g3Text("Нет свободной стереопары G3 Router. Объедини приложения в группу.","No free G3 Router stereo pairs. Group some apps.")
             return
         }
         let value = settings
         wantsMixer = true
         awaitingDevice = false
         busy = true
-        status = recovering ? "Восстанавливаю микшер…" : "Запускаю микшер…"
+        status = recovering ? g3Text("Восстанавливаю микшер…","Restoring mixer…") : g3Text("Запускаю микшер…","Starting mixer…")
         refreshDisplay()
         queue.async {
             do {
@@ -667,8 +908,12 @@ final class ArenaController: ObservableObject {
                 DispatchQueue.main.async {
                     guard cycle == self.recoveryID else { return }
                     self.running = true; self.busy = false; self.hostActive = true
+                    #if !STUDIO_PREVIEW
+                    UserDefaults.standard.set(true,forKey:"g3.wasActive")
+                    #endif
                     self.awaitingDevice = false; self.displayWarning = ""
-                    self.status = "G3 подключена"
+                    if self.settings.followPhysical == true { self.applyPositions() }
+                    self.status = g3Text("G3 подключена","G3 connected")
                 }
             } catch {
                 _ = self.stopConfigured()
@@ -684,14 +929,16 @@ final class ArenaController: ObservableObject {
     }
     func stop() {
         guard !busy else { return }
+        UserDefaults.standard.removeObject(forKey:"g3.wasActive")
         cancelRecovery()
         running = false; busy = true
         queue.async {
             let warning = self.stopConfigured()
-            DispatchQueue.main.async { self.busy = false; self.hostActive = false; self.status = warning ?? "Микшер отключён" }
+            DispatchQueue.main.async { self.busy = false; self.hostActive = false; self.status = warning ?? g3Text("Микшер отключён","Mixer disconnected") }
         }
     }
     func shutdown() {
+        UserDefaults.standard.removeObject(forKey:"g3.wasActive")
         observers.forEach { NotificationCenter.default.removeObserver($0); NSWorkspace.shared.notificationCenter.removeObserver($0) }
         for monitor in [keyMonitor,wheelMonitor,outsideWheel].compactMap({$0}) { NSEvent.removeMonitor(monitor) }
         positionTimer?.invalidate()
@@ -724,14 +971,14 @@ final class ArenaController: ObservableObject {
         guard !busy else { return }
         var next = settings
         next.addChannel(id,on:destination)
-        guard next.useRouter != true || next.routerFits else { displayWarning = "Все пары G3 Router заняты. Объедини приложения в группу."; return }
+        guard next.useRouter != true || next.routerFits else { displayWarning = g3Text("Все пары G3 Router заняты. Объедини приложения в группу.","All G3 Router pairs are in use. Group some apps."); return }
         settings = next
-        if displayWarning.hasPrefix("Все пары") { displayWarning = "" }
+        if displayWarning.hasPrefix(g3Text("Все пары","All G3 Router pairs")) { displayWarning = "" }
         commit()
     }
     func removeChannel(_ id: String) {
         guard !busy else { return }
-        if displayWarning.hasPrefix("Все пары") { displayWarning = "" }
+        if displayWarning.hasPrefix(g3Text("Все пары","All G3 Router pairs")) { displayWarning = "" }
         settings.removeChannel(id,on:bus)
         commit()
     }
@@ -798,9 +1045,9 @@ final class ArenaController: ObservableObject {
         if !group.isEmpty && !MixBus.allCases.contains(where:{next.includes(group,$0)}) {
             next.addChannel(group,on:bus)
         }
-        guard next.useRouter != true || next.routerFits else { displayWarning = "Все пары G3 Router заняты."; return }
+        guard next.useRouter != true || next.routerFits else { displayWarning = g3Text("Все пары G3 Router заняты.","All G3 Router pairs are in use."); return }
         settings = next
-        if displayWarning.hasPrefix("Все пары") { displayWarning = "" }
+        if displayWarning.hasPrefix(g3Text("Все пары","All G3 Router pairs")) { displayWarning = "" }
         if old != settings.source(for:id) {
             for b in MixBus.allCases where !settings.includes(old,b) { settings.solos?[b.rawValue]?.remove(old) }
         }
@@ -810,10 +1057,10 @@ final class ArenaController: ObservableObject {
     func stopPads() { queue.async { self.engine.stopPads() } }
     func play(_ i: Int) {
         let path = settings.pads[i]
-        guard running else { status = "Сначала нажми «Подключить»"; return }
+        guard running else { status = g3Text("Сначала нажми «Подключить»","Click Connect first"); return }
         guard !path.isEmpty else { return }
         guard MixBus.allCases.contains(where:{settings.includes(settings.source(for:"soundpad"),$0)}) else {
-            padMessage = "Добавь SoundPad в микс или назначь ему канал в «Приложениях»."
+            padMessage = g3Text("Добавь SoundPad в микс или назначь ему канал в «Приложениях».","Add SoundPad to a mix or assign it to a channel under Apps.")
             return
         }
         padMessage = ""
@@ -841,7 +1088,7 @@ final class ArenaController: ObservableObject {
                     self.queue.async { self.engine.clearVoice(i) }
                     self.settings.pads[i] = file.path
                     self.setPad(i) { $0.name = String(url.deletingPathExtension().lastPathComponent.prefix(12)); $0.waveform = wave }
-                case let .failure(error): self.padMessage = "Ошибка импорта · " + String(describing:error)
+                case let .failure(error): self.padMessage = g3Text("Ошибка импорта · ","Import failed · ") + String(describing:error)
                 }
             }
         }
@@ -859,9 +1106,21 @@ final class ArenaController: ObservableObject {
         do { try Data(contentsOf:file).write(to:url,options:.atomic); padMessage = "" }
         catch { padMessage = error.localizedDescription }
     }
-    private func handle(_ event: G3Event) {
-        guard !asleep, !awaitingDevice else { return }
+    func handle(_ event: G3Event) {
+        guard !asleep, !awaitingDevice, !exchangingProfile else { return }
+        guard connected || running else { return }
         switch event {
+        case .fader(5, let value):
+            guard (0...100).contains(value) else { return }
+            encoderValue = value
+            guard running, !busy, let target = settings.encoderBus,
+                  let selected = target == -1 ? bus : MixBus(rawValue:target) else { return }
+            var masters = settings.masters ?? [:]
+            var route = settings.master(selected)
+            route.level = Float(value)/100
+            masters[selected.rawValue] = route
+            settings.masters = masters
+            commit(deferSave:true)
         case .fader(let index, let value) where (1...4).contains(index):
             guard physical[index-1] != value else { return }
             physical[index-1] = value
@@ -937,6 +1196,7 @@ struct ArenaView: View {
     @ObservedObject var model: ArenaController
     init(model: ArenaController = ArenaController()) { self.model = model }
     @AppStorage("g3.background") private var background = false
+    @AppStorage("g3.language") private var language = "ru"
     @State private var launchStatus = SMAppService.mainApp.status
     @State private var launchError = ""
     @Environment(\.openWindow) private var openWindow
@@ -947,6 +1207,12 @@ struct ArenaView: View {
     @State private var choosing = false
     @State private var heldPad: Int?
     @State private var removingPad: Int?
+    @AppStorage("g3.syncLights") private var syncLights = false
+    @AppStorage("g3.channelWidth") private var channelWidth = 141.0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var presetNote = ""
+    @State private var restoring = false
+    @State private var editingStrip:PickerApp?
     @State private var routing = false
     @State private var plugins: [String] = []
     private let colors: [Int] = [0xffa959,0xffdd00,0x00f87c,0x0077ff,0x7b5eff,0xff2ee7,0xff3062,0xffffff]
@@ -976,16 +1242,121 @@ struct ArenaView: View {
             scan()
         }
     }
-    private let ringNames = ["Динамика 1","Динамика 2","Динамика 3",
-        "Постоянный · оранжевый","Постоянный · зелёный","Постоянный · фиолетовый","Постоянный · красный",
-        "Дыхание · оранжевый","Дыхание · зелёный","Дыхание · фиолетовый","Дыхание · красный"]
+    private var ringNames: [String] { [g3Text("Динамика 1","Dynamic 1"),g3Text("Динамика 2","Dynamic 2"),g3Text("Динамика 3","Dynamic 3"),
+        g3Text("Постоянный · оранжевый","Solid · Orange"),g3Text("Постоянный · зелёный","Solid · Green"),g3Text("Постоянный · фиолетовый","Solid · Purple"),g3Text("Постоянный · красный","Solid · Red"),
+        g3Text("Дыхание · оранжевый","Breathing · Orange"),g3Text("Дыхание · зелёный","Breathing · Green"),g3Text("Дыхание · фиолетовый","Breathing · Purple"),g3Text("Дыхание · красный","Breathing · Red")] }
+    private func chooseProfile(_ importing:Bool) {
+        if importing {
+            let panel = NSOpenPanel()
+            panel.message = g3Text("Выбери доверенный файл .g3profile. Он заменит настройки, сочетания и эффекты текущего профиля. Перед заменой будет создана копия.","Select a trusted .g3profile file. It will replace settings, shortcuts and effects in the current profile after a backup.")
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            scan()
+            model.exchangeProfile(url:url,importingFile:true,plugins:plugins)
+        } else {
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = "G3-Profile.g3profile"
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            model.exchangeProfile(url:url,importingFile:false,plugins:[])
+        }
+    }
+    private var diagnostics: some View {
+        VStack(alignment:.leading,spacing:7) {
+            HStack {
+                Text(g3Text("Диагностика","Diagnostics")).font(.title2.bold())
+                Spacer()
+                Button(g3Text("Прочитать G3","Read G3")) { model.rescanHardware() }.disabled(!model.connected || model.busy)
+            }
+            HStack(spacing:18) {
+                diagnosticRow("USB · HID",model.connected)
+                diagnosticRow(g3Text("Микрофон","Microphone"),AVCaptureDevice.authorizationStatus(for:.audio) == .authorized)
+            }
+            if !model.firmware.isEmpty { Text(model.firmware).font(.caption.monospacedDigit()) }
+            ForEach(model.warnings,id:\.self) { issue in Label(issue,systemImage:"exclamationmark.triangle").foregroundStyle(.orange) }
+            ForEach(["G3","G3 PC-2","G3 Router","G3 Chat","G3 Stream"],id:\.self) { name in
+                diagnosticRow(name,model.deviceNames.contains(name))
+            }
+            HStack(spacing:18) {
+                diagnosticRow("DeepFilterNet",model.aiReady && !model.aiOverloaded)
+                diagnosticRow(g3Text("Стереопары G3 Router","G3 Router stereo pairs"),model.settings.routerFits)
+            }
+            Divider()
+            HStack {
+                ForEach(0..<4,id:\.self) { i in
+                    VStack {
+                        Text("F"+String(i+1)).bold().foregroundStyle(accent)
+                        Text(model.physical[i].map { String($0)+"%" } ?? "—").monospacedDigit()
+                    }.frame(maxWidth:.infinity).padding(10).background(.white.opacity(0.06),in:RoundedRectangle(cornerRadius:10))
+                }
+            }
+            Button(g3Text("Применить положения F1–F4 к выбранному миксу","Apply F1–F4 positions to the selected mix")) { model.applyPositions() }
+                .disabled(model.busy || model.awaitingDevice || model.physical.contains(nil))
+            Toggle(g3Text("Брать уровни с фейдеров при подключении и после сна","Use physical fader positions on connection and wake"),isOn:Binding(get:{model.settings.followPhysical == true},set:{model.settings.followPhysical = $0; model.commit()}))
+            HStack {
+                Picker(g3Text("Энкодер G3 · эксперимент","G3 encoder · experimental"),selection:Binding(get:{model.settings.encoderBus ?? -2},set:{model.settings.encoderBus = $0 == -2 ? nil : $0; model.commit()})) {
+                    Text(g3Text("Выкл","Off")).tag(-2)
+                    Text(g3Text("Выбранный микс","Selected mix")).tag(-1)
+                    ForEach(order,id:\.rawValue) { b in Text(title(b)).tag(b.rawValue) }
+                }.frame(width:410)
+                Spacer()
+                Text(model.encoderValue.map { String($0)+"%" } ?? "—").monospacedDigit()
+            }
+            HStack {
+                Button(model.learning ? g3Text("Отмена","Cancel") : g3Text("Обучить нажатию","Learn press")) { model.learnButton(!model.learning) }.disabled(!model.connected)
+                if model.learning { Text(g3Text("Дважды нажми и отпусти энкодер","Press and release the encoder twice")) }
+                if model.learned != 0 {
+                    Text(String(format:"Mute · 0x%04X",model.learned))
+                    Button(g3Text("Забыть","Forget")) { model.learnButton(false) }
+                }
+            }
+            Text(g3Text("Вращение задаёт абсолютную громкость микса. Сначала проверь показания при выключенном назначении.","Rotation sets the absolute mix volume. Check the reading with assignment off first.")).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+    private func diagnosticRow(_ name:String,_ ok:Bool) -> some View {
+        HStack {
+            Image(systemName:ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill").foregroundStyle(ok ? Color.green : Color.orange)
+            Text(name)
+            Spacer()
+            Text(ok ? g3Text("Готово","Ready") : g3Text("Проверь","Check")).foregroundStyle(.secondary)
+        }
+    }
     private var softwareSettings: some View {
         VStack(alignment:.leading,spacing:16) {
-            Text("G3 Mixer").font(.title2.bold())
-            Toggle("Оставлять микшер в строке меню после закрытия окна",isOn:$background)
-            Text("Миксы, кнопки и фейдеры продолжат работать. Чтобы полностью выйти, выбери «Завершить G3 Mixer» в строке меню.").foregroundStyle(.secondary)
+            UpdatePanel(checker:model.updates)
+            HStack {
+                Text(g3Text("Ширина канала","Channel width"))
+                Slider(value:$channelWidth,in:141...220,step:1).frame(width:180)
+                Text("\(Int(channelWidth)) pt")
+                Button(g3Text("Сбросить","Reset")) { channelWidth = 141 }
+            }
+            Button(g3Text("Восстановить резервную копию профиля…","Restore profile backup…")) { restoring = true }
+                .disabled(model.busy || model.running || model.awaitingDevice)
+                .confirmationDialog(g3Text("Заменить текущие настройки профиля?","Replace current profile settings?"),isPresented:$restoring) {
+                    Button(g3Text("Восстановить","Restore")) { model.restoreCheckpoint() }
+                }
+            Picker(g3Text("Язык","Language"),selection:$language) {
+                Text("Русский").tag("ru")
+                Text("English").tag("en")
+            }.pickerStyle(.segmented).frame(width:300)
+                .onChange(of:language) { _,_ in
+                    if !model.running && !model.busy && !model.awaitingDevice {
+                        model.status = g3Text("Микшер остановлен","Mixer stopped")
+                    }
+                }
             Divider()
-            Toggle("Открывать при входе в macOS",isOn:Binding(get:{
+            HStack {
+                Text(g3Text("Текущий профиль","Current profile")).bold()
+                Spacer()
+                Button(g3Text("Экспорт профиля…","Export profile…")) { chooseProfile(false) }
+                Button(g3Text("Импорт профиля…","Import profile…")) { chooseProfile(true) }
+            }.disabled(model.running || model.busy || model.awaitingDevice || !model.importing.isEmpty)
+            Text(g3Text("Отключи микшер для переноса настроек, звуков и пресетов VST3 одним файлом.","Disconnect the mixer to transfer settings, sounds and VST3 presets in a single file.")).font(.caption).foregroundStyle(.secondary)
+            if model.exchangingProfile { ProgressView().controlSize(.small) }
+            if !model.profileNote.isEmpty { Text(model.profileNote).textSelection(.enabled) }
+            Divider()
+            Toggle(g3Text("Оставлять микшер в строке меню после закрытия окна","Keep the mixer in the menu bar when closing the window"),isOn:$background)
+            Text(g3Text("Миксы, кнопки и фейдеры продолжат работать. Чтобы полностью выйти, выбери «Завершить G3 Mixer» в строке меню.","Mixes, buttons and faders stay active. To exit, choose Quit G3 Mixer in the menu bar.")).foregroundStyle(.secondary)
+            Divider()
+            Toggle(g3Text("Открывать при входе в macOS","Open at login"),isOn:Binding(get:{
                 launchStatus == .enabled || launchStatus == .requiresApproval
             },set:{ enabled in
                 launchError = ""
@@ -996,7 +1367,7 @@ struct ArenaView: View {
                 launchStatus = SMAppService.mainApp.status
             }))
             if launchStatus == .requiresApproval {
-                Button("Разрешить в настройках macOS") { SMAppService.openSystemSettingsLoginItems() }
+                Button(g3Text("Разрешить в настройках macOS","Allow in macOS settings")) { SMAppService.openSystemSettingsLoginItems() }
             }
             if !launchError.isEmpty { Text(launchError).foregroundStyle(.orange) }
         }.onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in
@@ -1005,24 +1376,25 @@ struct ArenaView: View {
     }
     private var hardwareLights: some View {
         VStack(alignment:.leading,spacing:9) {
-            Picker("Световое кольцо",selection:Binding(get:{model.settings.ringEffect ?? -2},set:{ value in
+            Toggle(g3Text("При обнаружении копировать цвета G3 в неактивный профиль","Read device colors into the idle profile on detection"),isOn:$syncLights)
+            Picker(g3Text("Световое кольцо","Light ring"),selection:Binding(get:{model.settings.ringEffect ?? -2},set:{ value in
                 model.settings.ringEffect = value == -2 ? nil : value
                 if value >= -1 { model.settings.breathing = false }
                 model.commit()
             })) {
-                Text("Не менять").tag(-2)
-                Text("Выключить").tag(-1)
+                Text(g3Text("Не менять","Keep current")).tag(-2)
+                Text(g3Text("Выключить","Turn off")).tag(-1)
                 ForEach(ringNames.indices,id: \.self) { i in Text(ringNames[i]).tag(i) }
             }.frame(width:415)
-            Picker("Monitor и NR в выключенном состоянии",selection:Binding(get:{model.settings.inactiveKeyColor ?? -1},set:{ value in
+            Picker(g3Text("Monitor и NR в выключенном состоянии","Inactive Monitor and NR buttons"),selection:Binding(get:{model.settings.inactiveKeyColor ?? -1},set:{ value in
                 model.settings.inactiveKeyColor = value < 0 ? nil : value
                 model.commit()
             })) {
-                Text("Не менять").tag(-1)
-                Text("Погасить").tag(0)
-                Text("Белый").tag(1)
+                Text(g3Text("Не менять","Keep current")).tag(-1)
+                Text(g3Text("Погасить","Dark")).tag(0)
+                Text(g3Text("Белый","White")).tag(1)
             }.frame(width:505)
-            Toggle("Показывать состояние SoundPad на кнопках G3",isOn:Binding(get:{model.settings.syncPadLights == true},set:{ value in
+            Toggle(g3Text("Показывать состояние SoundPad на кнопках G3","Show SoundPad status on G3 buttons"),isOn:Binding(get:{model.settings.syncPadLights == true},set:{ value in
                 model.settings.syncPadLights = value
                 model.commit()
             }))
@@ -1032,38 +1404,39 @@ struct ArenaView: View {
         VStack(alignment: .leading, spacing: 7) {
             if model.connected {
                 HStack {
-                    Text(model.firmware.isEmpty ? "Версии G3 не получены" : model.firmware).font(.callout.monospacedDigit()).textSelection(.enabled)
+                    Text(model.firmware.isEmpty ? g3Text("Версии G3 не получены","G3 versions unavailable") : model.firmware).font(.callout.monospacedDigit()).textSelection(.enabled)
                     Spacer()
-                    Button("Взять цвета G3") {
+                    Button(g3Text("Взять цвета G3","Read G3 colors")) {
                         model.settings.importLighting(model.deviceLights)
                         model.commit()
                     }.disabled(model.deviceLights.isEmpty || model.busy)
-                    .help("Скопировать доступные значения подсветки при подключении в профиль")
+                    .help(g3Text("Скопировать доступные значения подсветки при подключении в профиль","Copy available device colors into this profile"))
                 }
             }
             HStack {
-                Text("Яркость")
+                Text(g3Text("Яркость","Brightness"))
                 Slider(value: Binding(get: { Double(model.settings.brightness ?? 80) }, set: { model.settings.brightness = Int($0); model.commit() }), in: 0...100).frame(width: 210)
-                Text(model.settings.brightness.map { "\($0)%" } ?? "Как на G3")
-                Toggle("Пульсация яркости с Mac", isOn: Binding(get: { model.settings.breathing == true }, set: {
+                Text(model.settings.brightness.map { "\($0)%" } ?? g3Text("Как на G3","Device"))
+                Toggle(g3Text("Пульсация яркости с Mac","Pulse brightness from Mac"), isOn: Binding(get: { model.settings.breathing == true }, set: {
                     model.settings.breathing = $0
+                    if $0 { model.settings.reactive = false }
                     if model.settings.brightness == nil { model.settings.brightness = 80 }
                     model.commit()
                 }))
             }
             hardwareLights
-            Text("Палитра G3").font(.title2.bold())
-            Text("Цвет отправляется при работающем микшере. Прочерк оставляет текущий цвет устройства.").font(.callout).foregroundStyle(.secondary)
+            Text(g3Text("Палитра G3","G3 palette")).font(.title2.bold())
+            Text(g3Text("Цвет отправляется при работающем микшере. Прочерк оставляет текущий цвет устройства.","Colors apply while the mixer runs. A dash keeps the current device color.")).font(.callout).foregroundStyle(.secondary)
             ForEach(0..<9, id: \.self) { i in
                 HStack(spacing: 17) {
-                    Text(i < 5 ? ["Стрим","Наушники","Чат","Mute","Звук включён"][i] : "Пэд \(i-4)").frame(width: 110, alignment: .leading)
+                    Text(i < 5 ? [g3Text("Стрим","Stream"),g3Text("Наушники","Headphones"),g3Text("Чат","Chat"),"Mute",g3Text("Звук включён","Unmuted")][i] : g3Text("Пэд \(i-4)","Pad \(i-4)")).frame(width: 110, alignment: .leading)
                     ForEach(MatrixSettings.palette(i), id: \.self) { n in
                         swatch(i, n)
                     }
                     Button("—") {
                         model.settings.lights?.removeValue(forKey: String(i))
                         model.commit()
-                    }.help("Больше не менять эту зону")
+                    }.help(g3Text("Больше не менять эту зону","Leave this zone unchanged"))
                 }
             }
         }
@@ -1080,7 +1453,7 @@ struct ArenaView: View {
         } label: {
             Circle().fill(tint).frame(width: 24,height: 24)
                 .overlay { if selected { Image(systemName: "checkmark").bold().foregroundStyle(.black) } }
-        }.buttonStyle(.plain).accessibilityLabel("Цвет \(n+1)")
+        }.buttonStyle(.plain).accessibilityLabel(g3Text("Цвет \(n+1)","Color \(n+1)"))
     }
     private var applications: [PickerApp] {
         model.available.filter { !["", "mic"].contains($0.id) && !MatrixSettings.channels.contains($0.id) }
@@ -1091,12 +1464,12 @@ struct ArenaView: View {
         let active = !group.isEmpty || model.settings.allSlots.contains(id) || ["pc2","soundpad"].contains(id) || model.settings.useRouter != true
         return HStack(spacing:12) {
             sourceLabel(item).frame(maxWidth:.infinity,alignment:.leading)
-            Picker("Канал",selection:Binding(get:{model.settings.assignments?[id] ?? ""},set:{model.setGroup(id,$0)})) {
-                Text("Без группы").tag("")
+            Picker(g3Text("Канал","Channel"),selection:Binding(get:{model.settings.assignments?[id] ?? ""},set:{model.setGroup(id,$0)})) {
+                Text(g3Text("Без группы","Ungrouped")).tag("")
                 ForEach(MatrixSettings.channels,id:\.self) { Text(String($0.dropFirst(4))).tag($0) }
             }.labelsHidden().frame(width:140)
             Slider(value:Binding(get:{model.settings.inputLevel(id)},set:{model.setInput(id,$0)}),in:0...1,step:0.01)
-                .frame(width:136).disabled(!active).accessibilityLabel("Вход " + item.name)
+                .frame(width:136).disabled(!active).accessibilityLabel(g3Text("Вход ","Input ") + item.name)
             Text(active ? "\(Int((model.settings.inputLevel(id)*100).rounded()))%" : "—")
                 .monospacedDigit().frame(width:45,alignment:.trailing)
         }.padding(.horizontal,10).frame(height:38)
@@ -1105,24 +1478,24 @@ struct ArenaView: View {
     }
     private var groups: some View {
         VStack(alignment:.leading,spacing:10) {
-            Text("Маршрутизация приложений").font(.title2.bold())
-            Toggle("Использовать устройство G3 Router",isOn:Binding(get:{model.settings.useRouter == true},set:{model.settings.useRouter = $0;model.commit()}))
+            Text(g3Text("Маршрутизация приложений","App routing")).font(.title2.bold())
+            Toggle(g3Text("Использовать устройство G3 Router","Use G3 Router"),isOn:Binding(get:{model.settings.useRouter == true},set:{model.settings.useRouter = $0;model.commit()}))
                 .disabled(model.running || model.busy || model.awaitingDevice || (!model.routerInstalled && model.settings.useRouter != true))
-            if !model.routerInstalled { Text("Драйвер G3 Router не установлен").font(.caption).foregroundStyle(.secondary) }
+            if !model.routerInstalled { Text(g3Text("Драйвер G3 Router не установлен","G3 Router driver missing")).font(.caption).foregroundStyle(.secondary) }
             if model.settings.useRouter == true {
-                Toggle("При подключении временно выбрать G3 Router выходом macOS",isOn:Binding(get:{model.settings.automaticOutput == true},set:{ on in
+                Toggle(g3Text("При подключении временно выбрать G3 Router выходом macOS","Temporarily use G3 Router as macOS output on connection"),isOn:Binding(get:{model.settings.automaticOutput == true},set:{ on in
                     model.settings.automaticOutput = on
                     if on { model.addChannel("mix.System",on:.headphone) }
                     model.commit()
                 })).disabled(model.running || model.busy)
             }
-            Text(model.settings.useRouter == true ? "System принимает остальные приложения. Для отдельных приложений и групп доступны ещё пять стереопар." : "Громкость входа действует во всех миксах до фейдера канала.")
+            Text(model.settings.useRouter == true ? g3Text("System принимает остальные приложения. Для отдельных приложений и групп доступны ещё пять стереопар.","System receives unassigned apps. Five more stereo pairs are available for apps and groups.") : g3Text("Громкость входа действует во всех миксах до фейдера канала.","Input level applies before the channel fader in all mixes."))
                 .font(.callout).foregroundStyle(.secondary)
-            TextField("Найти приложение или источник",text:$filterText).textFieldStyle(.roundedBorder)
+            TextField(g3Text("Найти приложение или источник","Find an app or source"),text:$filterText).textFieldStyle(.roundedBorder)
             HStack {
-                Text("Источник"); Spacer()
-                Text("Канал").frame(width:140,alignment:.leading)
-                Text("Громкость входа").frame(width:195,alignment:.trailing)
+                Text(g3Text("Источник","Source")); Spacer()
+                Text(g3Text("Канал","Channel")).frame(width:140,alignment:.leading)
+                Text(g3Text("Громкость входа","Input level")).frame(width:195,alignment:.trailing)
             }.font(.caption.bold()).foregroundStyle(.secondary).padding(.horizontal,10)
             LazyVStack(spacing:4) {
                 ForEach(applications.filter { filterText.isEmpty || $0.name.localizedCaseInsensitiveContains(filterText) }) { item in inputRow(item) }
@@ -1131,7 +1504,7 @@ struct ArenaView: View {
     }
     private func groupPanel(_ id: String) -> some View {
         VStack(alignment:.leading) {
-            Text("Источники · " + String(id.dropFirst(4))).font(.headline)
+            Text(g3Text("Источники · ","Sources · ") + String(id.dropFirst(4))).font(.headline)
             ScrollView {
                 LazyVStack(alignment:.leading) {
                     ForEach(applications) { item in
@@ -1153,17 +1526,17 @@ struct ArenaView: View {
         VStack(alignment: .leading, spacing: 17) {
             HStack(spacing: 12) {
                 Image(systemName: "slider.vertical.3").font(.title).foregroundStyle(accent)
-                if model.recordingTake { Label("Запись XLR",systemImage:"record.circle").foregroundStyle(.red) }
+                if model.recordingTake { Label(g3Text("Запись XLR","XLR recording"),systemImage:"record.circle").foregroundStyle(.red) }
                 Text("G3 MIXER").font(.headline.bold())
-                Picker("Профиль", selection: Binding(get: { model.settings.profile ?? 0 }, set: model.switchProfile)) {
-                    Text("Обычный").tag(0)
-                    Text("Игры").tag(1)
-                    Text("Стрим").tag(2)
+                Picker(g3Text("Профиль","Profile"), selection: Binding(get: { model.settings.profile ?? 0 }, set: model.switchProfile)) {
+                    Text(g3Text("Обычный","Default")).tag(0)
+                    Text(g3Text("Игры","Gaming")).tag(1)
+                    Text(g3Text("Стрим","Stream")).tag(2)
                 }.frame(width: 200).disabled(model.busy || model.awaitingDevice || !model.importing.isEmpty)
                 Spacer()
                 Circle().fill(model.running ? accent : .gray).frame(width: 8, height: 8)
-                Text(model.running ? "G3 подключена" : model.connected ? "G3 обнаружена" : "Нет USB").font(.callout)
-                Button(model.running ? "Отключить" : model.awaitingDevice ? "Отменить ожидание" : "Подключить") {
+                Text(model.running ? g3Text("G3 подключена","G3 connected") : model.connected ? g3Text("G3 обнаружена","G3 detected") : g3Text("Нет USB","No USB")).font(.callout)
+                Button(model.running ? g3Text("Отключить","Disconnect") : model.awaitingDevice ? g3Text("Отменить ожидание","Stop waiting") : g3Text("Подключить","Connect")) {
                     if model.running { model.stop() }
                     else if model.awaitingDevice { model.cancelRecovery() }
                     else { model.start() }
@@ -1172,11 +1545,11 @@ struct ArenaView: View {
             }
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 8) {
-                    nav(0,"Микшер","slider.vertical.3")
-                    nav(1,"Приложения","square.grid.2x2")
+                    nav(0,g3Text("Микшер","Mixer"),"slider.vertical.3")
+                    nav(1,g3Text("Приложения","Apps"),"square.grid.2x2")
                     nav(3,"SoundPad","square.grid.3x3")
-                    nav(6,"Горячие клавиши","keyboard")
-                    nav(4,"Настройки","gearshape")
+                    nav(6,g3Text("Горячие клавиши","Shortcuts"),"keyboard")
+                    nav(4,g3Text("Настройки","Settings"),"gearshape")
                     Spacer()
                     if page == 0 { quickPads }
                 }.frame(width: 160).padding(.vertical,8)
@@ -1190,17 +1563,21 @@ struct ArenaView: View {
                         HStack {
                             Text("SoundPad").font(.title2.bold())
                             Spacer()
-                            Button("Остановить все") { model.stopPads() }.disabled(!model.running)
+                            Button(g3Text("Остановить все","Stop all")) { model.stopPads() }.disabled(!model.running)
                         }
                         pads
                     case 4:
-                        Picker("Настройки",selection:$settingsPage) {
-                            Text("Устройство").tag(0)
-                            Text("Приложение").tag(3)
-                            Text("Микрофон").tag(1)
+                        Picker(g3Text("Настройки","Settings"),selection:$settingsPage) {
+                            Text(g3Text("Устройство","Device")).tag(0)
+                            Text(g3Text("Приложение","General")).tag(3)
+                            Text(g3Text("Микрофон","Microphone")).tag(1)
                             Text("VST3").tag(2)
+                            Text(g3Text("Автоматика","Automation")).tag(5)
+                            Text(g3Text("Диагностика","Diagnostics")).tag(4)
                         }.labelsHidden().pickerStyle(.segmented)
                         if settingsPage == 0 { lights }
+                        else if settingsPage == 5 { automation }
+                        else if settingsPage == 4 { diagnostics }
                         else if settingsPage == 3 { softwareSettings }
                         else if settingsPage == 1 { voice }
                         else { effects }
@@ -1215,31 +1592,39 @@ struct ArenaView: View {
                 meter("Stream", "return:Stream")
                 meter("Chat", "return:Chat")
             }
+            if model.aiOverloaded { Text(g3Text("Перегрузка DeepFilter · временно без AI","DeepFilter overloaded · AI temporarily bypassed")).foregroundStyle(.orange) }
             Text(model.displayWarning.isEmpty ? model.status : model.displayWarning).font(.callout).textSelection(.enabled)
             HStack {
                 Text(model.endpoints)
                 Spacer()
                 if model.connected {
                     Text("G3  " + model.physical.enumerated().map { "F" + String($0.offset+1) + " " + ($0.element.map(String.init) ?? "—") }.joined(separator:"   "))
-                    Text("Monitor " + (model.hardwareMonitor.map { $0 ? "вкл" : "выкл" } ?? "—"))
-                } else { Text("G3 · нет USB") }
+                    Text("Monitor " + (model.hardwareMonitor.map { $0 ? g3Text("вкл","on") : g3Text("выкл","off") } ?? "—"))
+                } else { Text(g3Text("G3 · нет USB","G3 · no USB")) }
             }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
         }.padding(20).frame(width: 1000)
             .background(Color(red: 0.065, green: 0.075, blue: 0.105))
-            .disabled(model.offerConnection && !routing && !choosing)
+            .disabled(model.exchangingProfile || (model.offerConnection && !routing && !choosing))
             .overlay {
                 if model.offerConnection && !routing && !choosing { connectionPrompt }
             }
+            .overlay(alignment:.bottom) {
+                if !model.notice.isEmpty {
+                    Text(model.notice).padding(10).background(.regularMaterial,in:Capsule()).allowsHitTesting(false)
+                }
+            }
+            .environment(\.locale,Locale(identifier:language))
             .preferredColorScheme(.dark).tint(accent)
             .sheet(isPresented:$microphonePanel) {
                 VStack {
                     HStack {
-                        Picker("XLR",selection:$micTab) { Text("Микрофон").tag(0); Text("VST3").tag(1) }.pickerStyle(.segmented)
-                        Button("Готово") { microphonePanel = false }.keyboardShortcut(.defaultAction)
+                        Picker("XLR",selection:$micTab) { Text(g3Text("Микрофон","Microphone")).tag(0); Text("VST3").tag(1) }.pickerStyle(.segmented)
+                        Button(g3Text("Готово","Ready")) { microphonePanel = false }.keyboardShortcut(.defaultAction)
                     }
                     ScrollView { if micTab == 0 { voice } else { effects } }
                 }.padding(20).frame(width:770,height:560)
             }
+            .sheet(item:$editingStrip) { item in ScrollView { channelOptions(item.id) }.frame(width:590,height:590) }
             .sheet(isPresented:$routing) { routerTable }
             .onAppear {
                 #if !STUDIO_PREVIEW
@@ -1260,17 +1645,17 @@ struct ArenaView: View {
                         Text("Maono G3").font(.title2.bold())
                         HStack(spacing:6) {
                             Circle().fill(.green).frame(width:7,height:7)
-                            Text("Обнаружена по USB").foregroundStyle(.secondary)
+                            Text(g3Text("Обнаружена по USB","Detected via USB")).foregroundStyle(.secondary)
                         }
                     }
                 }
-                Text("Подключить G3 к микшеру?").font(.headline)
-                Text("В наушниках зазвучит микс «" + title(model.bus) + "».")
+                Text(g3Text("Подключить G3 к микшеру?","Connect G3 to the mixer?")).font(.headline)
+                Text(g3Text("В наушниках зазвучит микс «","Headphones will play «") + title(model.bus) + "».")
                     .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                 HStack(spacing:12) {
                     Spacer()
-                    Button("Позже") { model.dismissConnection() }.keyboardShortcut(.cancelAction)
-                    Button("Подключить") { model.acceptConnection() }
+                    Button(g3Text("Позже","Later")) { model.dismissConnection() }.keyboardShortcut(.cancelAction)
+                    Button(g3Text("Подключить","Connect")) { model.acceptConnection() }
                         .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(model.busy)
                 }.controlSize(.large)
             }.padding(24).frame(width:390)
@@ -1283,14 +1668,14 @@ struct ArenaView: View {
         let level = max(0, min(1, model.peaks[key] ?? 0))
         return VStack(alignment: .leading) {
             Text(name).font(.caption.bold())
-            ProgressView(value: Double(level.squareRoot())).tint(accent)
+            ProgressView(value: Double(level.squareRoot())).tint(level > 0.95 ? .red : level > 0.65 ? .yellow : .green).animation(.linear(duration:0.06),value:level)
         }
     }
     private func title(_ bus: MixBus) -> String {
-        ["Наушники","Стрим","Чат"][bus.rawValue]
+        [g3Text("Наушники","Headphones"),g3Text("Стрим","Stream"),g3Text("Чат","Chat")][bus.rawValue]
     }
     private func nav(_ index: Int, _ name: String, _ symbol: String) -> some View {
-        Button { page = index } label: {
+        Button { withAnimation(.easeOut(duration:0.14)) { page = index } } label: {
             Label(name,systemImage:symbol).font(.system(size:14,weight:.medium))
                 .frame(maxWidth:.infinity,alignment:.leading).padding(11)
                 .foregroundStyle(page == index ? Color.black : Color.white)
@@ -1320,7 +1705,7 @@ struct ArenaView: View {
                     let linked = model.settings.links?[b.rawValue] == true
                     Button { model.settings.setLink(b,enabled:!linked); model.commit() } label: {
                         Image(systemName:"link").foregroundStyle(linked ? color : .secondary)
-                    }.buttonStyle(.plain).help("Связать общие каналы со стримом")
+                    }.buttonStyle(.plain).help(g3Text("Связать общие каналы со стримом","Link shared channels to Stream"))
                 }
                 Text("\(Int((r.level*100).rounded()))%").monospacedDigit()
                 Button { model.master(b) { $0.muted.toggle() } } label: {
@@ -1351,7 +1736,7 @@ struct ArenaView: View {
             HStack {
                 Button("SoundPad") { page = 3 }.buttonStyle(.plain).bold()
                 Spacer()
-                Button { model.stopPads() } label: { Image(systemName:"stop.fill") }.buttonStyle(.plain).help("Остановить все")
+                Button { model.stopPads() } label: { Image(systemName:"stop.fill") }.buttonStyle(.plain).help(g3Text("Остановить все","Stop all"))
             }
             ForEach(0..<4,id:\.self) { i in
                 let empty = model.settings.pads[i].isEmpty
@@ -1359,7 +1744,7 @@ struct ArenaView: View {
                 Button { if empty { model.pick(i) } else { model.play(i) } } label: {
                     HStack {
                         Text("P\(i+1)").bold().foregroundStyle(accent)
-                        Text(empty ? "Добавить" : name).lineLimit(1).truncationMode(.middle)
+                        Text(empty ? g3Text("Добавить","Add") : name).lineLimit(1).truncationMode(.middle)
                         Spacer()
                         Image(systemName:empty ? "plus" : "play.fill")
                     }.padding(7).background(.white.opacity(model.padActivity & (1 << i) != 0 ? 0.22 : 0.055),in:RoundedRectangle(cornerRadius:6))
@@ -1374,6 +1759,10 @@ struct ArenaView: View {
                         })
                         .onDisappear { if heldPad == i { heldPad = nil; model.releasePad(i) } }
                 }
+            }
+            .dropDestination(for:URL.self) { urls,_ in
+                guard urls.count == 1, let url = urls.first, url.isFileURL, !model.importing.contains(i) else { return false }
+                model.importSound(url,i); return true
             }
             }
         }.font(.caption)
@@ -1391,7 +1780,7 @@ struct ArenaView: View {
     @ViewBuilder private func tableCell(_ id: String, _ b: MixBus) -> some View {
         let r = model.settings.route(id,b)
         if !model.settings.includes(id,b) {
-            Button("+ Добавить") { model.addChannel(id,on:b) }.frame(width:190).disabled(model.busy)
+            Button(g3Text("+ Добавить","+ Add")) { model.addChannel(id,on:b) }.frame(width:190).disabled(model.busy)
         } else {
         HStack {
             Button { model.edit(id,b) { $0.muted.toggle() } } label: {
@@ -1410,7 +1799,7 @@ struct ArenaView: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             try MixerRouting(model.settings).data().write(to:url,options:.atomic)
-            routingMessage = "Сохранено в " + url.lastPathComponent
+            routingMessage = g3Text("Сохранено в ","Saved to ") + url.lastPathComponent
         } catch { routingMessage = error.localizedDescription }
     }
     private func changeRoutes(reset: Bool) {
@@ -1425,17 +1814,17 @@ struct ArenaView: View {
                 panel.allowedContentTypes = [.json]
                 guard panel.runModal() == .OK, let url = panel.url else { return }
                 guard let size = try url.resourceValues(forKeys:[.fileSizeKey]).fileSize, size <= 4194304 else {
-                    throw MatrixError.message("Слишком большой файл маршрутов")
+                    throw MatrixError.message(g3Text("Слишком большой файл маршрутов","Routing file too large"))
                 }
                 data = try Data(contentsOf:url)
             }
             guard !model.running, !model.busy, !model.awaitingDevice else { return }
             let next = try model.settings.applyingRouting(data)
             let dialog = NSAlert()
-            dialog.messageText = reset ? "Сбросить маршруты профиля?" : "Заменить маршруты профиля?"
-            dialog.informativeText = "Изменятся каналы, уровни и назначения приложений. Эффекты, звуки и сочетания останутся прежними. Текущие маршруты сохранятся в резервной копии."
-            dialog.addButton(withTitle:"Отмена")
-            dialog.addButton(withTitle:reset ? "Сбросить" : "Импортировать")
+            dialog.messageText = reset ? g3Text("Сбросить маршруты профиля?","Reset routing for this profile?") : g3Text("Заменить маршруты профиля?","Replace routing for this profile?")
+            dialog.informativeText = g3Text("Изменятся каналы, уровни и назначения приложений. Эффекты, звуки и сочетания останутся прежними. Текущие маршруты сохранятся в резервной копии.","Channels, levels and app assignments will change. Effects, sounds and shortcuts will stay. Current routes will be backed up.")
+            dialog.addButton(withTitle:g3Text("Отмена","Cancel"))
+            dialog.addButton(withTitle:reset ? g3Text("Сбросить","Reset") : g3Text("Импортировать","Import"))
             guard dialog.runModal() == .alertSecondButtonReturn, !model.running, !model.busy, !model.awaitingDevice else { return }
             let folder = g3ConfigDir.appendingPathComponent("RoutingBackups")
             try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
@@ -1443,30 +1832,30 @@ struct ArenaView: View {
             try MixerRouting(model.settings).data().write(to:backup,options:.atomic)
             model.settings = next
             model.commit()
-            routingMessage = "Маршруты обновлены. Копия в ~/.config/g3d/RoutingBackups"
+            routingMessage = g3Text("Маршруты обновлены. Копия в ~/.config/g3d/RoutingBackups","Routing updated. Backup in ~/.config/g3d/RoutingBackups")
         } catch { routingMessage = String(describing:error) }
     }
     private var routerTable: some View {
         VStack(alignment:.leading,spacing:14) {
             HStack {
                 Text("Pro Router").font(.title2.bold())
-                Button("Экспорт…") { exportRoutes() }
-                Button("Импорт…") { changeRoutes(reset:false) }.disabled(model.running || model.busy || model.awaitingDevice)
-                Button("Сбросить…") { changeRoutes(reset:true) }.disabled(model.running || model.busy || model.awaitingDevice)
-                Button { NSWorkspace.shared.open(g3ConfigDir.appendingPathComponent("RoutingBackups")) } label: { Image(systemName:"folder") }.help("Резервные копии")
+                Button(g3Text("Экспорт…","Export…")) { exportRoutes() }
+                Button(g3Text("Импорт…","Import…")) { changeRoutes(reset:false) }.disabled(model.running || model.busy || model.awaitingDevice)
+                Button(g3Text("Сбросить…","Reset…")) { changeRoutes(reset:true) }.disabled(model.running || model.busy || model.awaitingDevice)
+                Button { NSWorkspace.shared.open(g3ConfigDir.appendingPathComponent("RoutingBackups")) } label: { Image(systemName:"folder") }.help(g3Text("Резервные копии","Backups"))
                 Spacer()
-                Button("Готово") { routing = false }.keyboardShortcut(.defaultAction)
+                Button(g3Text("Готово","Ready")) { routing = false }.keyboardShortcut(.defaultAction)
             }
             if !routingMessage.isEmpty { Text(routingMessage).font(.caption).textSelection(.enabled) }
-            if model.running { Text("Для импорта и сброса отключи микшер.").font(.caption) }
-            Text("При связи громкость и Mute общих каналов копируются из стрима и следуют за ним.").foregroundStyle(.secondary)
+            if model.running { Text(g3Text("Для импорта и сброса отключи микшер.","Disconnect the mixer before importing or resetting.")).font(.caption) }
+            Text(g3Text("При связи громкость и Mute общих каналов копируются из стрима и следуют за ним.","Linked channels copy and follow Stream volume and mute.")).foregroundStyle(.secondary)
             HStack {
-                Text("Источник").frame(width:154,alignment:.leading)
+                Text(g3Text("Источник","Source")).frame(width:154,alignment:.leading)
                 ForEach(order,id: \.rawValue) { b in
                     HStack {
                         Text(title(b)).foregroundStyle(tint(b)).bold()
                         if b != .stream {
-                            Toggle("Связать",isOn:Binding(get:{model.settings.links?[b.rawValue] == true},set:{on in
+                            Toggle(g3Text("Связать","Link"),isOn:Binding(get:{model.settings.links?[b.rawValue] == true},set:{on in
                                 model.settings.setLink(b,enabled:on)
                                 model.commit()
                             })).controlSize(.small)
@@ -1519,35 +1908,49 @@ struct ArenaView: View {
             HStack(spacing:10) { ForEach(order,id: \.rawValue) { mixTab($0) } }
             ScrollViewReader { proxy in
                 HStack {
+                    Button { model.toggleStems() } label: { Label("WAV",systemImage:model.capturing ? "stop.fill" : "record.circle") }
+                        .tint(model.capturing ? .red : nil).disabled(!model.running || model.busy)
+                        .help(g3Text("Отдельные WAV всех входов до фейдеров и mute","All inputs as separate pre-fader, pre-mute WAV files"))
                     Button { routing = true } label: { Label("Pro Router",systemImage:"tablecells") }
-                    Text("Первые 4 канала → F1–F4").font(.caption).foregroundStyle(.secondary)
+                    Text(g3Text("Первые 4 канала → F1–F4","First 4 channels → F1–F4")).font(.caption).foregroundStyle(.secondary)
                     if channels.count > 5 {
-                        Button { withAnimation { proxy.scrollTo(channels.first ?? "",anchor:.leading) } } label: { Image(systemName:"chevron.left") }.help("К первому каналу")
-                        Button { withAnimation { proxy.scrollTo(channels.last ?? "",anchor:.trailing) } } label: { Image(systemName:"chevron.right") }.help("К последнему каналу")
+                        Button { withAnimation { proxy.scrollTo(channels.first ?? "",anchor:.leading) } } label: { Image(systemName:"chevron.left") }.help(g3Text("К первому каналу","First channel"))
+                        Button { withAnimation { proxy.scrollTo(channels.last ?? "",anchor:.trailing) } } label: { Image(systemName:"chevron.right") }.help(g3Text("К последнему каналу","Last channel"))
                     }
                     Spacer()
                     if model.settings.solos?[model.bus.rawValue]?.isEmpty == false {
-                        Button("Снять соло") { model.settings.solos?[model.bus.rawValue] = []; model.commit() }
+                        Button(g3Text("Снять соло","Clear solo")) { model.settings.solos?[model.bus.rawValue] = []; model.commit() }
                     }
-                    Button { choosing = true } label: { Label("Добавить канал",systemImage:"plus") }
+                    Button { choosing = true } label: { Label(g3Text("Добавить канал","Add channel"),systemImage:"plus") }
                         .disabled(model.busy).popover(isPresented:$choosing) { sourceMenu(proxy) }
                 }
                 if channels.isEmpty {
                     Button { choosing = true } label: {
-                        Label("Добавить первый канал",systemImage:"plus.circle").font(.headline)
+                        Label(g3Text("Добавить первый канал","Add first channel"),systemImage:"plus.circle").font(.headline)
                             .frame(maxWidth:.infinity).frame(height:245).contentShape(Rectangle())
                             .overlay(RoundedRectangle(cornerRadius:10).stroke(.secondary,style:StrokeStyle(lineWidth:1,dash:[5,5])))
                     }.buttonStyle(.plain)
                 } else {
                     ScrollView(.horizontal) {
                         HStack(spacing:10) {
-                            ForEach(channels,id: \.self) { key in strip(key).frame(width:141).id(key) }
+                            ForEach(channels,id: \.self) { key in strip(key).frame(width:min(220,max(141,channelWidth))).id(key) }
                         }.padding(.bottom,12)
                     }.id(model.bus.rawValue).frame(height:289)
                 }
             }
         }
         .coordinateSpace(name:"mixPanel")
+        .dropDestination(for:URL.self) { urls,_ in
+            guard !model.busy else { return false }
+            var accepted = false
+            for url in urls where url.isFileURL && url.pathExtension.lowercased() == "app" {
+                guard let id = Bundle(url:url)?.bundleIdentifier, id != Bundle.main.bundleIdentifier else { continue }
+                model.icons[id] = NSWorkspace.shared.icon(forFile:url.path)
+                model.addChannel(id,on:model.bus)
+                accepted = true
+            }
+            return accepted
+        }
         .onPreferenceChange(SlotBounds.self) { slotBounds = $0 }
         .overlay(alignment:.topLeading) {
             if let moving, moving.bus == model.bus {
@@ -1566,7 +1969,8 @@ struct ArenaView: View {
         }
     }
     private func sourceItem(_ id: String) -> PickerApp {
-        model.available.first { $0.id == id } ?? PickerApp(id:id,name:g3targetName(id))
+        if let name = model.settings.strips?[id]?.name, !name.isEmpty { return PickerApp(id:id,name:name) }
+        return model.available.first { $0.id == id } ?? PickerApp(id:id,name:g3targetName(id))
     }
     private func sourceLabel(_ item: PickerApp) -> some View {
         Label {
@@ -1582,9 +1986,9 @@ struct ArenaView: View {
     private func sourceMenu(_ proxy: ScrollViewProxy) -> some View {
         ScrollView {
             VStack(alignment:.leading,spacing:4) {
-                Text("Добавить в " + title(model.bus)).bold().foregroundStyle(tint(model.bus))
+                Text(g3Text("Добавить в ","Add to ") + title(model.bus)).bold().foregroundStyle(tint(model.bus))
                 Divider()
-                if choices.isEmpty { Text("Все доступные каналы добавлены") }
+                if choices.isEmpty { Text(g3Text("Все доступные каналы добавлены","All available channels added")) }
                 ForEach(choices) { item in
                     Button {
                         choosing = false
@@ -1609,17 +2013,18 @@ struct ArenaView: View {
         let r = model.settings.route(id,model.bus)
         let solo = model.settings.isSolo(id,model.bus)
         let level = id.isEmpty ? 0 : Double(r.level)
-        let peak = Double(max(0,min(1,(model.peaks[id] ?? 0)*model.settings.effective(id,model.bus)))).squareRoot()
+        let style = model.settings.strips?[id]?.color ?? 0
+        let paint = palette.indices.contains(style) ? palette[style] : Color.white
         return VStack(spacing:8) {
             HStack(spacing:5) {
                 Text(position < 4 ? "F\(position+1)" : "№\(position+1)")
                     .bold().foregroundStyle(position < 4 ? tint(model.bus) : Color.secondary)
-                    .help(position < 4 ? "Физический фейдер G3" : "Только в приложении")
+                    .help(position < 4 ? g3Text("Физический фейдер G3","Physical G3 fader") : g3Text("Только в приложении","Software only"))
                 Spacer(minLength:0)
                 Text("\(Int(round(level*100)))%").monospacedDigit().bold()
                 Button { model.removeChannel(key) } label: {
                     Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)
-                }.buttonStyle(.plain).disabled(model.busy).help("Удалить канал из микса")
+                }.buttonStyle(.plain).disabled(model.busy).help(g3Text("Удалить канал из микса","Remove channel from mix"))
             }
             HStack(spacing:3) {
                 Image(systemName:"line.3.horizontal").foregroundStyle(.secondary).font(.caption2)
@@ -1627,7 +2032,7 @@ struct ArenaView: View {
             }.frame(maxWidth:.infinity,alignment:.leading).frame(height:29).contentShape(Rectangle())
                 .background(.white.opacity(0.065),in:RoundedRectangle(cornerRadius:5))
                 .overlay(dragHandle(key))
-                .help(sourceItem(key).name + " · Перетащи, чтобы изменить порядок")
+                .help(sourceItem(key).name + g3Text(" · Перетащи, чтобы изменить порядок"," · Drag to reorder"))
             HStack(spacing:15) {
                 VStack { Text("100"); Spacer(); Text("75"); Spacer(); Text("50"); Spacer(); Text("25"); Spacer(); Text("0") }.font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                 ZStack {
@@ -1635,17 +2040,14 @@ struct ArenaView: View {
                     Capsule().fill(accent.opacity(0.65)).frame(width:6,height:108*level).offset(y:54*(1-level))
                     RoundedRectangle(cornerRadius:5).fill(.linearGradient(colors:[.white,.gray],startPoint:.top,endPoint:.bottom))
                         .frame(width:42,height:22).overlay(Rectangle().fill(.black).frame(height:2)).shadow(radius:4).offset(y:54-108*level)
-                }.frame(width:60,height:108).contentShape(Rectangle())
+                }.frame(width:60,height:108).animation(reduceMotion ? nil : .linear(duration:0.045),value:level).contentShape(Rectangle())
                     .gesture(DragGesture(minimumDistance:0).onChanged { e in
                         model.setLevelFromUI(id, Float(max(0,min(1,1-e.location.y/108))))
                     }).disabled(id.isEmpty || r.muted)
-                ZStack(alignment:.bottom) {
-                    Capsule().fill(.black.opacity(0.5))
-                    Capsule().fill(.green).frame(height:108*peak)
-                }.frame(width:7,height:108)
+                stereoMeter(id)
             }.frame(height:108).padding(.vertical,10).opacity(id.isEmpty ? 0.3 : 1)
             HStack {
-                Text("Gain").foregroundStyle(.secondary)
+                Text("Gain").foregroundStyle(.secondary).help(g3Text("Все миксы · −48…+48 дБ","All mixes · −48…+48 dB"))
                 TextField("dB",value:Binding(get:{r.gainDB},set:{model.setSourceGainDB(id,$0)}),format:.number).frame(width:44)
                 Text("dB")
             }.font(.caption).disabled(id.isEmpty)
@@ -1655,28 +2057,35 @@ struct ArenaView: View {
                     model.commit()
                 } label: {
                     Text("S").bold().frame(width:30,height:29).background(solo ? accent : Color.white.opacity(0.09),in:RoundedRectangle(cornerRadius:7)).foregroundStyle(solo ? Color.black : Color.white)
-                }.buttonStyle(.plain).help("Solo · только этот канал в выбранном миксе")
+                }.buttonStyle(.plain).help(g3Text("Solo · только этот канал в выбранном миксе","Solo · isolate in the selected mix"))
                 Button { model.change(id) { $0.muted.toggle() } } label: {
                 Text("M").bold()
                     .frame(maxWidth:.infinity).padding(7).background(r.muted ? Color.red : Color.white.opacity(0.09),in:RoundedRectangle(cornerRadius:7))
-                }.buttonStyle(.plain).help("Mute · отключить канал")
-                Button { if id == "mic" { micTab = 0; microphonePanel = true } else if id == "soundpad" { page = 3 } else if MatrixSettings.channels.contains(id) { selectedGroup = id } else { routing = true } } label: {
+                }.buttonStyle(.plain).help(g3Text("Mute · отключить канал","Mute channel"))
+                Button { editingStrip = sourceItem(id) } label: {
                     Image(systemName:"slider.horizontal.3").frame(width:31,height:29).background(.white.opacity(0.09),in:RoundedRectangle(cornerRadius:7))
-                }.buttonStyle(.plain).help("Настроить канал")
+                }.buttonStyle(.plain).help(g3Text("Настроить канал","Channel settings"))
             }
         }.padding(9).frame(maxWidth:.infinity)
-            .background(RoundedRectangle(cornerRadius:13).fill(.white.opacity(0.055)).overlay(dragHandle(key)))
+            .background(RoundedRectangle(cornerRadius:13).fill(paint.opacity(style == 0 ? 0.055 : 0.18)).overlay(dragHandle(key)))
             .background(GeometryReader { geo in
                 Color.clear.preference(key:SlotBounds.self,value:[position:geo.frame(in:.named("mixPanel"))])
             })
             .overlay(RoundedRectangle(cornerRadius:13).stroke(hovered ? tint(model.bus) : .clear,lineWidth:2).allowsHitTesting(false))
             .popover(isPresented:Binding(get:{!routing && selectedGroup == key},set:{if !$0 { selectedGroup = nil }})) { groupPanel(key) }
             .contextMenu {
-                if MatrixSettings.channels.contains(key) { Button("Источники канала") { selectedGroup = key } }
-                Button("В начало") { model.moveChannel(key,to:0) }.disabled(position == 0)
-                Button("Влево") { model.moveChannel(key,to:position-1) }.disabled(position == 0)
-                Button("Вправо") { model.moveChannel(key,to:position+1) }.disabled(position+1 >= channels.count)
-                Button("В конец") { model.moveChannel(key,to:channels.count-1) }.disabled(position+1 == channels.count)
+                Button(g3Text("Настроить канал…","Channel settings…")) { editingStrip = sourceItem(id) }
+                Button(r.muted ? g3Text("Включить звук","Unmute") : g3Text("Выключить звук","Mute")) { model.change(id) { $0.muted.toggle() } }
+                Button(g3Text("Убрать из микса","Remove from mix")) { model.removeChannel(key) }
+                Divider()
+                if id == "mic" { Button("XLR · VST3") { micTab = 0; microphonePanel = true } }
+                if id == "soundpad" { Button("SoundPad") { page = 3 } }
+                Button("Pro Router") { routing = true }
+                if MatrixSettings.channels.contains(key) { Button(g3Text("Источники канала","Channel sources")) { selectedGroup = key } }
+                Button(g3Text("В начало","Move to start")) { model.moveChannel(key,to:0) }.disabled(position == 0)
+                Button(g3Text("Влево","Move left")) { model.moveChannel(key,to:position-1) }.disabled(position == 0)
+                Button(g3Text("Вправо","Move right")) { model.moveChannel(key,to:position+1) }.disabled(position+1 >= channels.count)
+                Button(g3Text("В конец","Move to end")) { model.moveChannel(key,to:channels.count-1) }.disabled(position+1 == channels.count)
             }
     }
     private func dsp<T>(_ key: WritableKeyPath<Dynamics,T>) -> Binding<T> {
@@ -1697,9 +2106,9 @@ struct ArenaView: View {
     private var equalizer: some View {
         VStack(alignment:.leading) {
             HStack {
-                Text("Эквалайзер · дБ").font(.headline)
+                Text(g3Text("Эквалайзер · дБ","Equalizer · dB")).font(.headline)
                 Spacer()
-                Button("Сбросить EQ") { dsp(\.bands).wrappedValue = Array(repeating:0,count:10) }
+                Button(g3Text("Сбросить EQ","Reset EQ")) { dsp(\.bands).wrappedValue = Array(repeating:0,count:10) }
             }
             HStack {
                 ForEach(0..<10,id: \.self) { i in
@@ -1710,47 +2119,49 @@ struct ArenaView: View {
                     }.font(.caption).frame(maxWidth:.infinity)
                 }
             }
-            control("Порог шума, дБ",\.gateDB,-80 ... -15).disabled(!model.settings.gate)
-            Toggle("Компрессор",isOn:dsp(\.compressor))
-            control("Порог, дБ",\.threshold,-48 ... 0).disabled(!dsp(\.compressor).wrappedValue)
-            control("Сжатие, к 1",\.ratio,1 ... 16).disabled(!dsp(\.compressor).wrappedValue)
-            Toggle("Лимитер",isOn:dsp(\.limiter))
-            control("Потолок, дБ",\.ceiling,-18 ... 0).disabled(!dsp(\.limiter).wrappedValue)
+            spectrumView("mic")
+            presetButtons("mic")
+            control(g3Text("Порог шума, дБ","Gate threshold, dB"),\.gateDB,-80 ... -15).disabled(!model.settings.gate)
+            Toggle(g3Text("Компрессор","Compressor"),isOn:dsp(\.compressor))
+            control(g3Text("Порог, дБ","Threshold, dB"),\.threshold,-48 ... 0).disabled(!dsp(\.compressor).wrappedValue)
+            control(g3Text("Сжатие, к 1","Ratio"),\.ratio,1 ... 16).disabled(!dsp(\.compressor).wrappedValue)
+            Toggle(g3Text("Лимитер","Limiter"),isOn:dsp(\.limiter))
+            control(g3Text("Потолок, дБ","Ceiling, dB"),\.ceiling,-18 ... 0).disabled(!dsp(\.limiter).wrappedValue)
         }
     }
     private var voice: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text("Микрофон XLR").font(.title2.bold())
+            Text(g3Text("Микрофон XLR","XLR microphone")).font(.title2.bold())
             VStack(alignment:.leading,spacing:9) {
                 HStack {
                     Picker("Monitor",selection:Binding(get:{model.hardwareMonitor.map { $0 ? 1 : 0 } ?? -1},set:{model.setControl(0x2058,$0)})) {
                         Text("—").tag(-1).disabled(true)
-                        Text("Выкл").tag(0)
-                        Text("Вкл").tag(1)
+                        Text(g3Text("Выкл","Off")).tag(0)
+                        Text(g3Text("Вкл","On")).tag(1)
                     }
-                    Picker("Шумоподавление G3",selection:Binding(get:{model.hardwareNoise ?? -1},set:{model.setControl(0x205e,$0)})) {
+                    Picker(g3Text("Шумоподавление G3","G3 noise reduction"),selection:Binding(get:{model.hardwareNoise ?? -1},set:{model.setControl(0x205e,$0)})) {
                         Text("—").tag(-1).disabled(true)
-                        Text("Выкл").tag(0)
-                        Text("Слабое").tag(1)
-                        Text("Сильное").tag(2)
+                        Text(g3Text("Выкл","Off")).tag(0)
+                        Text(g3Text("Слабое","Low")).tag(1)
+                        Text(g3Text("Сильное","High")).tag(2)
                         Text("AI").tag(3).disabled(true)
                     }
                 }.disabled(!model.hostActive || model.busy || model.updatingControl)
-                Text(model.controlMessage.isEmpty ? "Аппаратный Monitor идёт напрямую в наушники. При одновременном прослушивании XLR через микшер голос может дублироваться." : model.controlMessage).font(.caption).foregroundStyle(.secondary)
+                Text(model.controlMessage.isEmpty ? g3Text("Аппаратный Monitor идёт напрямую в наушники. При одновременном прослушивании XLR через микшер голос может дублироваться.","Hardware monitoring feeds headphones directly. Monitoring XLR through the mixer at the same time may double your voice.") : model.controlMessage).font(.caption).foregroundStyle(.secondary)
             }
             HStack {
-                Toggle("Срез ниже 80 Гц", isOn: $model.settings.highPass)
-                Toggle("Шумовой порог", isOn: $model.settings.gate)
+                Toggle(g3Text("Срез ниже 80 Гц","Low cut at 80 Hz"), isOn: $model.settings.highPass)
+                Toggle(g3Text("Шумовой порог","Noise gate"), isOn: $model.settings.gate)
             }.onChange(of: model.settings.highPass) { model.commit() }
                 .onChange(of: model.settings.gate) { model.commit() }
-            Picker("Голос XLR", selection: Binding(get: { model.settings.voiceSemitones ?? 0 }, set: { model.settings.voiceSemitones = $0; model.commit() })) {
-                Text("Ниже").tag(-5)
-                Text("Без эффекта").tag(0)
-                Text("Выше").tag(5)
+            Picker(g3Text("Голос XLR","XLR pitch"), selection: Binding(get: { model.settings.voiceSemitones ?? 0 }, set: { model.settings.voiceSemitones = $0; model.commit() })) {
+                Text(g3Text("Ниже","Lower")).tag(-5)
+                Text(g3Text("Без эффекта","Natural")).tag(0)
+                Text(g3Text("Выше","Higher")).tag(5)
             }.pickerStyle(.segmented)
             Toggle("AI DeepFilter · 35 dB / beta 0.05", isOn: Binding(get: { model.settings.ai == true }, set: { model.setAI($0) }))
                 .disabled(!model.aiReady || model.busy)
-            Text("AI работает в отдельном потоке с дополнительным буфером; качество речи и сквозная задержка ещё требуют проверки.").font(.caption2).foregroundStyle(.secondary)
+            Text(g3Text("AI работает в отдельном потоке с дополнительным буфером; качество речи и сквозная задержка ещё требуют проверки.","AI uses a separate worker and extra buffering. Voice quality and monitoring latency still need testing.")).font(.caption2).foregroundStyle(.secondary)
             Divider()
             equalizer
         }
@@ -1763,7 +2174,7 @@ struct ArenaView: View {
         do {
             if importing {
                 let panel = NSOpenPanel()
-                panel.message = "Выбери цепочку G3 (.g3fx) из доверенного источника"
+                panel.message = g3Text("Выбери цепочку G3 (.g3fx) из доверенного источника","Select a trusted G3 effects chain (.g3fx)")
                 guard panel.runModal() == .OK, let url = panel.url, !model.running, !model.busy else { return }
                 let data = try Data(contentsOf:url,options:.mappedIfSafe)
                 scan()
@@ -1774,26 +2185,26 @@ struct ArenaView: View {
                 model.settings.inserts = list
                 model.settings.bypassAll = bypass
                 model.commit()
-                chainMessage = "Импортировано эффектов · \(list.count). Предыдущая цепочка сохранена в " + backup.path
+                chainMessage = g3Text("Импортировано эффектов · \(list.count). Предыдущая цепочка сохранена в ","Imported \(list.count) effects. Previous chain saved to ") + backup.path
             } else {
                 let panel = NSSavePanel()
                 panel.nameFieldStringValue = "G3-XLR.g3fx"
                 guard panel.runModal() == .OK, let url = panel.url else { return }
                 try StudioChain(model.settings,folder:folder).data().write(to:url,options:.atomic)
-                chainMessage = "Цепочка сохранена"
+                chainMessage = g3Text("Цепочка сохранена","Chain saved")
             }
         } catch { chainMessage = String(describing:error) }
     }
     private var pluginManager: some View {
         VStack(alignment:.leading) {
             HStack {
-                Text("Менеджер VST3").font(.title2.bold())
+                Text(g3Text("Менеджер VST3","VST3 manager")).font(.title2.bold())
                 Spacer()
-                Button("Обновить") { scan() }
-                Button("Готово") { managing = false }.keyboardShortcut(.defaultAction)
+                Button(g3Text("Обновить","Refresh")) { scan() }
+                Button(g3Text("Готово","Ready")) { managing = false }.keyboardShortcut(.defaultAction)
             }
-            TextField("Поиск по названию или пути",text:$pluginFilter)
-            if plugins.isEmpty { Text("Плагины VST3 не найдены") }
+            TextField(g3Text("Поиск по названию или пути","Search name or path"),text:$pluginFilter)
+            if plugins.isEmpty { Text(g3Text("Плагины VST3 не найдены","No VST3 plug-ins found")) }
             ScrollView {
                 ForEach(plugins.filter { pluginFilter.isEmpty || $0.localizedCaseInsensitiveContains(pluginFilter) },id:\.self) { path in
                     HStack {
@@ -1803,7 +2214,7 @@ struct ArenaView: View {
                         }
                         Spacer()
                         Button("Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:path)]) }
-                        Button("Добавить") { appendPlugin(path); managing = false }.disabled(model.running || model.busy || !FileManager.default.fileExists(atPath:path))
+                        Button(g3Text("Добавить","Add")) { appendPlugin(path); managing = false }.disabled(model.running || model.busy || !FileManager.default.fileExists(atPath:path))
                     }.padding(7)
                 }
             }
@@ -1816,34 +2227,34 @@ struct ArenaView: View {
     private var effects: some View {
         VStack(alignment:.leading,spacing:15) {
             HStack {
-                Text("Цепочка XLR · VST3").font(.title2.bold())
+                Text(g3Text("Цепочка XLR · VST3","XLR effects · VST3")).font(.title2.bold())
                 Spacer()
-                Toggle("Обход всей цепочки",isOn:Binding(get:{model.settings.bypassAll == true},set:{model.settings.bypassAll = $0;model.commit()})).toggleStyle(.switch)
+                Toggle(g3Text("Обход всей цепочки","Bypass all"),isOn:Binding(get:{model.settings.bypassAll == true},set:{model.settings.bypassAll = $0;model.commit()})).toggleStyle(.switch)
             }
             VStack(alignment:.leading,spacing:8) {
                 HStack {
                     Button { model.toggleTake() } label: {
-                        Label(model.recordingTake ? "Остановить" : "Записать XLR",systemImage:model.recordingTake ? "stop.fill" : "record.circle")
+                        Label(model.recordingTake ? g3Text("Остановить","Stop") : g3Text("Записать XLR","Record XLR"),systemImage:model.recordingTake ? "stop.fill" : "record.circle")
                     }.disabled(!model.hostActive || model.playingTake)
-                    Text(String(format:"%.1f / 600 с",model.takeSeconds)).monospacedDigit()
+                    Text(String(format:g3Text("%.1f / 600 с","%.1f / 600 s"),model.takeSeconds)).monospacedDigit()
                     Spacer()
-                    Button(model.playingTake ? "Завершить" : "Прослушать") { model.togglePreview() }
+                    Button(model.playingTake ? g3Text("Завершить","Finish") : g3Text("Прослушать","Listen")) { model.togglePreview() }
                         .disabled(!model.hostActive || model.recordingTake || model.takeSeconds == 0)
                     Button("WAV…") { model.saveWAV() }.disabled(model.takeSeconds == 0 || model.recordingTake)
-                    Button("Удалить") { model.discardTake() }.disabled(model.takeSeconds == 0 || model.recordingTake)
+                    Button(g3Text("Удалить","Delete")) { model.discardTake() }.disabled(model.takeSeconds == 0 || model.recordingTake)
                 }
-                Text("Запись до обработки и Mute. При прослушивании в наушниках звучит проба с сохранёнными настройками VST3. Стрим и чат продолжают получать живой микс.").font(.caption).foregroundStyle(.secondary)
+                Text(g3Text("Запись до обработки и Mute. При прослушивании в наушниках звучит проба с сохранёнными настройками VST3. Стрим и чат продолжают получать живой микс.","Recording happens before processing and mute. Listen with saved VST3 settings in headphones while Stream and Chat stay live.")).font(.caption).foregroundStyle(.secondary)
                 if !model.takeError.isEmpty { Text(model.takeError).foregroundStyle(.orange) }
             }.padding(12).background(.white.opacity(0.06),in:RoundedRectangle(cornerRadius:10))
-            Text("Добавляй и перемещай эффекты при остановленном микшере. После запуска открой редактор. Настройки сохраняются в профиле.").foregroundStyle(.secondary)
+            Text(g3Text("Добавляй и перемещай эффекты при остановленном микшере. После запуска открой редактор. Настройки сохраняются в профиле.","Disconnect to add and reorder effects. Connect to open the editor. Settings are saved in the profile.")).foregroundStyle(.secondary)
             HStack {
-                Menu("Добавить эффект") {
+                Menu(g3Text("Добавить эффект","Add effect")) {
                     ForEach(plugins,id: \.self) { path in Button((path as NSString).lastPathComponent) { appendPlugin(path) } }
-                    Button("Выбрать файл…") { choosePlugin() }
+                    Button(g3Text("Выбрать файл…","Choose file…")) { choosePlugin() }
                 }.frame(width:210)
-                Button("Менеджер…") { scan(); managing = true }.sheet(isPresented:$managing) { pluginManager }
-                Button("Импорт…") { exchangeChain(importing:true) }
-                Button("Экспорт…") { exchangeChain(importing:false) }
+                Button(g3Text("Менеджер…","Manage…")) { scan(); managing = true }.sheet(isPresented:$managing) { pluginManager }
+                Button(g3Text("Импорт…","Import…")) { exchangeChain(importing:true) }
+                Button(g3Text("Экспорт…","Export…")) { exchangeChain(importing:false) }
             }.disabled(model.running || model.busy || model.awaitingDevice)
             if !chainMessage.isEmpty { Text(chainMessage).font(.caption).textSelection(.enabled) }
             ForEach(model.settings.inserts ?? []) { fx in insertRow(fx) }
@@ -1864,12 +2275,12 @@ struct ArenaView: View {
                 Spacer()
                 Button("↑") { modify(fx) { list,i in if i>0 { list.swapAt(i,i-1) } } }.disabled(model.running || model.busy)
                 Button("↓") { modify(fx) { list,i in if i+1<list.count { list.swapAt(i,i+1) } } }.disabled(model.running || model.busy)
-                Button("Редактор") { model.editor(fx.id) }.disabled(!model.running)
-                Button("Удалить") { modify(fx) { list,i in list.remove(at:i) } }.disabled(model.running || model.busy)
+                Button(g3Text("Редактор","Editor")) { model.editor(fx.id) }.disabled(!model.running)
+                Button(g3Text("Удалить","Delete")) { modify(fx) { list,i in list.remove(at:i) } }.disabled(model.running || model.busy)
             }
             HStack {
-                Toggle("Обход",isOn:Binding(get:{fx.bypass},set:{ x in modify(fx) { $0[$1].bypass = x } }))
-                Text("Доля эффекта")
+                Toggle(g3Text("Обход","Bypass"),isOn:Binding(get:{fx.bypass},set:{ x in modify(fx) { $0[$1].bypass = x } }))
+                Text(g3Text("Доля эффекта","Wet mix"))
                 Slider(value:Binding(get:{fx.wet},set:{x in modify(fx){ $0[$1].wet = x }}),in:0...1)
                 Text("\(Int(fx.wet*100))%")
             }
@@ -1878,18 +2289,18 @@ struct ArenaView: View {
     private var shortcuts: some View {
         VStack(alignment:.leading,spacing:9) {
             HStack {
-                Text("Горячие клавиши").font(.title2.bold())
+                Text(g3Text("Горячие клавиши","Shortcuts")).font(.title2.bold())
                 Spacer()
-                Toggle("Глобальные",isOn:Binding(get:{model.settings.globalKeys != false},set:{model.toggleGlobal($0)})).toggleStyle(.switch).disabled(model.recordingKey != nil)
+                Toggle(g3Text("Глобальные","Global"),isOn:Binding(get:{model.settings.globalKeys != false},set:{model.toggleGlobal($0)})).toggleStyle(.switch).disabled(model.recordingKey != nil)
             }
-            Text(model.recordingKey == nil ? "Нажми на сочетание для записи. Используй ⌘, ⌥ или ⌃ вместе с клавишей." : "Нажми новое сочетание. Esc отменяет запись.").foregroundStyle(.secondary)
-            Picker("⌥ + колесо мыши",selection:Binding(get:{model.settings.wheelBus ?? -1},set:{model.settings.wheelBus = $0; model.commit()})) {
-                Text("Выкл").tag(-1)
+            Text(model.recordingKey == nil ? g3Text("Нажми на сочетание для записи. Используй ⌘, ⌥ или ⌃ вместе с клавишей.","Click a shortcut to record it. Use ⌘, ⌥ or ⌃ with another key.") : g3Text("Нажми новое сочетание. Esc отменяет запись.","Press a new shortcut. Esc cancels.")).foregroundStyle(.secondary)
+            Picker(g3Text("⌥ + колесо мыши","⌥ + scroll wheel"),selection:Binding(get:{model.settings.wheelBus ?? -1},set:{model.settings.wheelBus = $0; model.commit()})) {
+                Text(g3Text("Выкл","Off")).tag(-1)
                 ForEach(order,id:\.rawValue) { b in Text(title(b)).tag(b.rawValue) }
             }.frame(width:320)
             if !model.hotkeyError.isEmpty { Text(model.hotkeyError).foregroundStyle(.orange) }
             ForEach(ArenaController.actions.indices,id:\.self) { i in
-                if let group = [0:"SoundPad",5:"Выключение звука",8:"Громкость миксов",14:"Общие"][i] {
+                if let group = [0:"SoundPad",5:g3Text("Выключение звука","Mute"),8:g3Text("Громкость миксов","Mix levels"),14:g3Text("Общие","General")][i] {
                     Text(group).font(.headline).padding(.top,6)
                 }
                 HStack {
@@ -1897,7 +2308,7 @@ struct ArenaView: View {
                     if i < 4 { Text(model.pad(i).name ?? (model.settings.pads[i] as NSString).lastPathComponent).foregroundStyle(.secondary).lineLimit(1) }
                     Spacer()
                     Button { model.recordShortcut(model.recordingKey == i ? nil : i) } label: {
-                        Text(model.recordingKey == i ? "Запись…" : model.shortcut(i)?.label ?? "Назначить").frame(width:128)
+                        Text(model.recordingKey == i ? g3Text("Запись…","Recording…") : model.shortcut(i)?.label ?? g3Text("Назначить","Assign")).frame(width:128)
                     }.tint(model.recordingKey == i ? accent : .secondary)
                     Button { model.assignShortcut(i,nil) } label: { Image(systemName:"xmark.circle") }
                         .buttonStyle(.plain).disabled(model.shortcut(i) == nil)
@@ -1911,9 +2322,9 @@ struct ArenaView: View {
             HStack(alignment:.top,spacing:10) {
                 ForEach(0..<4,id:\.self) { i in padCard(i) }
             }
-        }.confirmationDialog("Убрать звук с пэда?",isPresented:Binding(get:{removingPad != nil},set:{if !$0 { removingPad = nil }}),titleVisibility:.visible) {
-            if let i = removingPad { Button("Убрать с P" + String(i+1),role:.destructive) { model.removeSound(i) } }
-            Button("Отмена",role:.cancel) {}
+        }.confirmationDialog(g3Text("Убрать звук с пэда?","Remove sound from pad?"),isPresented:Binding(get:{removingPad != nil},set:{if !$0 { removingPad = nil }}),titleVisibility:.visible) {
+            if let i = removingPad { Button(g3Text("Убрать с P","Remove from P") + String(i+1),role:.destructive) { model.removeSound(i) } }
+            Button(g3Text("Отмена","Cancel"),role:.cancel) {}
         }
     }
     private func padCard(_ i:Int) -> some View {
@@ -1926,12 +2337,12 @@ struct ArenaView: View {
                 Spacer()
                 Text(model.shortcut(i)?.label ?? "").font(.caption).foregroundStyle(.secondary)
                 Menu {
-                    Button("Выбрать файл…") { model.pick(i) }
-                    Button("Экспорт…") { model.exportSound(i) }.disabled(empty)
-                    Button("Убрать звук",role:.destructive) { removingPad = i }.disabled(empty)
+                    Button(g3Text("Выбрать файл…","Choose file…")) { model.pick(i) }
+                    Button(g3Text("Экспорт…","Export…")) { model.exportSound(i) }.disabled(empty)
+                    Button(g3Text("Убрать звук","Remove sound"),role:.destructive) { removingPad = i }.disabled(empty)
                 } label: { Image(systemName:"ellipsis.circle") }.menuStyle(.borderlessButton).fixedSize()
             }
-            TextField("Название",text:Binding(get:{pad.name ?? (model.settings.pads[i] as NSString).lastPathComponent},set:{ x in model.setPad(i){$0.name = String(x.prefix(12))} })).disabled(empty)
+            TextField(g3Text("Название","Name"),text:Binding(get:{pad.name ?? (model.settings.pads[i] as NSString).lastPathComponent},set:{ x in model.setPad(i){$0.name = String(x.prefix(12))} })).disabled(empty)
             Button {
                 if empty { model.pick(i) } else { model.play(i) }
             } label: {
@@ -1961,17 +2372,17 @@ struct ArenaView: View {
                 }
             }
             Slider(value:Binding(get:{pad.volume},set:{x in model.setPad(i){$0.volume=x}}),in:0...1)
-            Picker("Режим",selection:Binding(get:{model.settings.padMode(i)},set:{ mode in
+            Picker(g3Text("Режим","Mode"),selection:Binding(get:{model.settings.padMode(i)},set:{ mode in
                 var modes = (0..<4).map { model.settings.padMode($0) }
                 modes[i] = mode
                 model.settings.padModes = modes
                 model.commit()
             })) {
-                Text("Один раз").tag("once")
-                Text("Удержание").tag("hold")
-                Text("Повтор").tag("loop")
+                Text(g3Text("Один раз","Once")).tag("once")
+                Text(g3Text("Удержание","Hold")).tag("hold")
+                Text(g3Text("Повтор","Loop")).tag("loop")
             }.labelsHidden()
-            Toggle("Продолжать",isOn:Binding(get:{pad.resume == true},set:{ x in model.setPad(i){$0.resume = x} }))
+            Toggle(g3Text("Продолжать","Resume"),isOn:Binding(get:{pad.resume == true},set:{ x in model.setPad(i){$0.resume = x} }))
             Divider()
             ForEach(MixBus.allCases,id:\.rawValue) { bus in
                 Toggle(title(bus),isOn:Binding(get:{model.pad(i).buses[bus.rawValue]},set:{x in model.setPad(i){$0.buses[bus.rawValue]=x}}))
@@ -1992,8 +2403,265 @@ struct ArenaView: View {
             Text("\(Int(r.level * 100))").monospacedDigit().frame(width: 28)
             Toggle("Mute", isOn: Binding(get: { model.settings.route(source, model.bus).muted }, set: { x in model.change(source) { $0.muted = x } }))
             TextField("dB", value: Binding(get: { model.settings.route(source, model.bus).gainDB }, set: { model.setSourceGainDB(source, $0) }), format: .number).frame(width: 46)
-                .help("Усиление только на выбранной вкладке")
+                .help(g3Text("Усиление во всех миксах · −48…+48 дБ","Gain across all mixes · −48…+48 dB"))
             Text("dB").font(.caption)
         }.disabled(source.isEmpty)
+    }
+}
+
+private struct UpdatePanel: View {
+    let checker: ReleaseCheck
+    @AppStorage("SUEnableAutomaticChecks") private var automatic = true
+    var body: some View {
+        VStack(alignment:.leading,spacing:10) {
+            HStack {
+                Text("G3 Mixer " + ReleaseCheck.current).font(.title2.bold())
+                Spacer()
+                Button(g3Text("Проверить обновления…","Check for updates…")) { checker.check() }
+            }
+            Toggle(g3Text("Предлагать обновления при запуске","Check for updates on launch"),isOn:$automatic)
+                .onChange(of:automatic) { _,on in checker.setAutomatic(on) }
+            Text(g3Text("Установка с перезапуском микшера. Драйверы и профили сохраняются.","Updates restart the mixer and retain your drivers and profiles."))
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+extension ArenaView {
+    private var palette:[Color] { [.white,.purple,.blue,.cyan,.green,.orange,.pink] }
+
+    private func stereoMeter(_ id:String) -> some View {
+        let scale = model.settings.effective(id,model.bus)
+        let pair = ["·L","·R"].map { Double((model.peaks[id+$0] ?? model.peaks[id] ?? 0)*scale) }
+        let peak = pair.max() ?? 0
+        return HStack(spacing:2) {
+            ForEach(0..<2,id:\.self) { i in
+                let height = max(0,min(1,1+log10(max(0.001,pair[i]))/3))*108
+                Capsule().fill(.black.opacity(0.5)).frame(width:4,height:108)
+                    .overlay(alignment:.bottom) {
+                        Capsule().fill(pair[i] >= 1 ? Color.red : pair[i] > 0.7 ? .yellow : .green).frame(height:height).animation(reduceMotion ? nil : .linear(duration:0.065),value:height)
+                    }
+            }
+        }.overlay(alignment:.topTrailing) {
+            Text(peak < 0.001 ? "−∞" : String(format:"%.0f",20*log10(peak))).font(.system(size:9).monospacedDigit()).fixedSize().offset(y:-13)
+        }.help("L / R · dBFS")
+    }
+
+    private func stripBinding<T>(_ id:String,_ key:WritableKeyPath<StripOptions,T>) -> Binding<T> {
+        Binding(get:{ (model.settings.strips?[id] ?? StripOptions())[keyPath:key] },set:{ value in
+            var table = model.settings.strips ?? [:]
+            table[id,default:StripOptions()][keyPath:key] = value
+            model.settings.strips = table
+            model.commit()
+        })
+    }
+
+    private func channelOptions(_ id:String) -> some View {
+        let config = model.settings.strips?[id] ?? StripOptions()
+        return VStack(alignment:.leading,spacing:14) {
+            HStack {
+                sourceLabel(sourceItem(id)).font(.title2.bold())
+                Spacer()
+                Button(g3Text("Готово","Done")) { editingStrip = nil }.keyboardShortcut(.defaultAction)
+            }
+            TextField(g3Text("Имя канала","Channel name"),text:stripBinding(id,\.name))
+            HStack {
+                ForEach(palette.indices,id:\.self) { i in
+                    Button { stripBinding(id,\.color).wrappedValue = i } label: {
+                        Circle().fill(palette[i]).frame(width:24,height:24).overlay {
+                            if config.color == i { Image(systemName:"checkmark").foregroundStyle(.black) }
+                        }
+                    }.buttonStyle(.plain)
+                }
+            }
+            if id != "soundpad" {
+                Text(g3Text("Обработка до фейдеров для всех миксов","Pre-fader processing for all mixes")).foregroundStyle(.secondary)
+                Stepper(g3Text("Задержка","Delay") + " · \(config.delay) ms",value:stripBinding(id,\.delay),in:0...500)
+                if id != "mic" {
+                    duckControls(id,config)
+                    spectrumView(id)
+                    HStack {
+                        ForEach(0..<10,id:\.self) { i in
+                            VStack {
+                                Text("\(Int(MicDSP.hz[i]))").font(.caption)
+                                Slider(value:stripBinding(id,\.dynamics.bands[i]),in:-12...12,step:1)
+                                    .frame(width:94).rotationEffect(.degrees(-90)).frame(width:42,height:100)
+                                Text("\(Int(config.dynamics.bands[i]))").monospacedDigit()
+                            }
+                        }
+                    }
+                    Toggle(g3Text("Компрессор","Compressor"),isOn:stripBinding(id,\.dynamics.compressor))
+                    HStack {
+                        Text("\(Int(config.dynamics.threshold)) dB")
+                        Slider(value:stripBinding(id,\.dynamics.threshold),in:-48...0,step:1)
+                        Stepper("\(Int(config.dynamics.ratio))∶1",value:stripBinding(id,\.dynamics.ratio),in:1...16)
+                    }.disabled(!config.dynamics.compressor)
+                    Toggle(g3Text("Лимитер","Limiter") + " · −2 dB",isOn:stripBinding(id,\.dynamics.limiter))
+                    if !MatrixSettings.channels.contains(id) { channelChain(id,config) }
+                    presetButtons(id)
+                } else {
+                    Button("XLR · EQ · VST3") { editingStrip = nil; page = 4; settingsPage = 1 }
+                }
+            } else { Button("SoundPad") { editingStrip = nil; page = 3 } }
+        }.padding(24).frame(width:560)
+    }
+
+    private var automation:some View {
+        VStack(alignment:.leading,spacing:16) {
+            GroupBox {
+                Picker(g3Text("Отправлять на PC-2","Send to PC-2"),selection:Binding(get:{model.settings.pc2OutputSource ?? -2},set:{ value in
+                    model.settings.pc2OutputSource = value == -2 ? nil : value; model.commit()
+                })) {
+                    Text(g3Text("Выкл","Off")).tag(-2)
+                    Text("XLR · Chat").tag(-1)
+                    Text(g3Text("Наушники","Headphones")).tag(0)
+                    Text(g3Text("Стрим","Stream")).tag(1)
+                    Text(g3Text("Чат","Chat")).tag(2)
+                }
+                Text(g3Text("Экспериментально. Вход PC-2 исключён. XLR следует громкости микрофона в чате.","Experimental. Excludes PC-2 input. XLR follows chat mic gain.")).font(.caption)
+            }
+            GroupBox {
+                Toggle(g3Text("Яркость G3 по уровню наушников","Follow headphone level with G3 brightness"),isOn:Binding(get:{model.settings.reactive == true},set:{ on in
+                    model.settings.reactive = on
+                    if on { model.settings.breathing = false; model.settings.brightness = model.settings.brightness ?? 80 }
+                    model.commit()
+                }))
+            }
+            GroupBox {
+                HStack {
+                    Text(g3Text("При запуске приложения","On app launch")).bold()
+                    Spacer()
+                    Button(g3Text("Выбрать приложение…","Choose app…")) {
+                        let p = NSOpenPanel(); p.allowedContentTypes = [.applicationBundle]
+                        if p.runModal() == .OK, let url = p.url, let id = Bundle(url:url)?.bundleIdentifier { model.rules[id] = model.settings.profile ?? 0 }
+                    }
+                }
+                ForEach(model.rules.keys.sorted(),id:\.self) { id in
+                    HStack {
+                        Text(g3targetName(id))
+                        Spacer()
+                        Picker("",selection:Binding(get:{model.rules[id] ?? 0},set:{model.rules[id] = $0})) {
+                            Text(g3Text("Обычный","Default")).tag(0)
+                            Text(g3Text("Игры","Gaming")).tag(1)
+                            Text(g3Text("Стрим","Stream")).tag(2)
+                        }.frame(width:170)
+                        Button { model.rules[id] = nil } label: { Image(systemName:"minus.circle") }
+                    }
+                }
+            }
+            HStack {
+                Link(g3Text("Обновление прошивки · инструкция Maono","Firmware upgrade · Maono guide"),destination:URL(string:"https://faq.maono.com/docs/G3-Software-User-Guide")!)
+                Spacer()
+                Link(g3Text("Сообщить об ошибке","Report issue"),destination:URL(string:"https://github.com/mainpatrul/G3Mixer/issues/new/choose")!)
+            }
+        }
+    }
+}
+
+extension ArenaView {
+    private func spectrumView(_ id:String) -> some View {
+        let levels = model.frequencies
+        return Canvas { context,size in
+            let dx = size.width/10
+            var curve = Path()
+            for i in 0..<10 {
+                let v = levels.indices.contains(i) ? levels[i] : 0
+                let h = size.height*CGFloat(max(0,1+log10(max(v,0.001))/3))
+                let x = dx*(CGFloat(i)+0.5)
+                let point = CGPoint(x:x,y:size.height-h)
+                if i == 0 { curve.move(to:point) } else { curve.addLine(to:point) }
+                let rect = CGRect(x:x-dx*0.36,y:size.height-h,width:dx*0.72,height:h)
+                context.fill(Path(roundedRect:rect,cornerRadius:3),with:.color(.purple.opacity(0.55)))
+            }
+            context.stroke(curve,with:.color(.yellow),lineWidth:1.6)
+        }.frame(height:65).background(.black.opacity(0.25),in:RoundedRectangle(cornerRadius:8))
+            .help(g3Text("Спектр после обработки · 31 Гц – 16 кГц","Post-FX spectrum · 31 Hz – 16 kHz"))
+            .onAppear { model.focusSpectrum(id) }.onDisappear { model.focusSpectrum(nil) }
+    }
+    private func duckControls(_ id:String,_ config:StripOptions) -> some View {
+        VStack(alignment:.leading,spacing:7) {
+            Toggle(g3Text("Ducking · приглушать при голосе XLR","Ducking · lower when XLR is active"),isOn:Binding(get:{config.ducks},set:{ on in
+                if on && config.duck == 0 { stripBinding(id,\.duck).wrappedValue = 12 }
+                stripBinding(id,\.duckEnabled).wrappedValue = on
+            }))
+            if config.ducks {
+                Stepper(g3Text("Приглушение","Reduction") + " · −\(config.duck) dB",value:stripBinding(id,\.duck),in:1...30)
+                timing(id,\.sensitivity,g3Text("Порог","Threshold"),-32,-60 ... -10,"dB")
+                timing(id,\.attackMS,g3Text("Атака","Attack"),10,1...250,"ms")
+                timing(id,\.releaseMS,g3Text("Восстановление","Release"),180,20...2000,"ms")
+            }
+        }
+    }
+    private func timing(_ id:String,_ key:WritableKeyPath<StripOptions,Int?>,_ label:String,_ fallback:Int,_ range:ClosedRange<Int>,_ unit:String) -> some View {
+        let field = stripBinding(id,key)
+        return HStack {
+            Text(label).frame(width:135,alignment:.leading)
+            Slider(value:Binding(get:{Double(field.wrappedValue ?? fallback)},set:{field.wrappedValue = Int($0)}),in:Double(range.lowerBound)...Double(range.upperBound),step:1)
+            Text("\(field.wrappedValue ?? fallback) \(unit)").monospacedDigit().frame(width:80)
+        }
+    }
+    private func changeFX(_ id:String,_ update:(inout [Insert])->Void) {
+        var item = model.settings.strips?[id] ?? StripOptions()
+        var list = item.effects
+        update(&list)
+        item.plugin = nil; item.chain = list
+        var table = model.settings.strips ?? [:]
+        table[id] = item
+        model.settings.strips = table; model.commit()
+    }
+    private func channelChain(_ id:String,_ config:StripOptions) -> some View {
+        VStack(alignment:.leading,spacing:7) {
+            HStack {
+                Text("VST3").bold()
+                Spacer()
+                Menu(g3Text("Добавить эффект","Add effect")) {
+                    ForEach(plugins,id:\.self) { path in
+                        Button(URL(fileURLWithPath:path).lastPathComponent) { changeFX(id) { $0.append(Insert(path:path)) } }
+                    }
+                }.disabled(model.running || model.busy || config.effects.count >= 64)
+            }
+            ForEach(config.effects) { fx in
+                HStack {
+                    Button { changeFX(id) { list in if let i = list.firstIndex(where:{$0.id == fx.id}) { list[i].bypass.toggle() } } }
+                    label: { Image(systemName:fx.bypass ? "pause.circle" : "power.circle.fill") }
+                    Text(URL(fileURLWithPath:fx.path).deletingPathExtension().lastPathComponent).lineLimit(1)
+                    Slider(value:Binding(get:{fx.wet},set:{ x in changeFX(id) { list in if let i = list.firstIndex(where:{$0.id == fx.id}) { list[i].wet = x } } }),in:0...1).frame(width:95)
+                    Text("\(Int(fx.wet*100))%").monospacedDigit()
+                    Button(g3Text("Редактор","Editor")) { model.editor(fx.id) }.disabled(!model.running)
+                    Button("↑") { changeFX(id) { list in if let i = list.firstIndex(where:{$0.id == fx.id}), i > 0 { list.swapAt(i,i-1) } } }
+                    Button("−") { changeFX(id) { $0.removeAll { $0.id == fx.id } } }.disabled(model.running || model.busy)
+                }
+            }
+            Text(g3Text("Для добавления и удаления плагинов отключи микшер.","Disconnect to add or remove plug-ins.")).font(.caption)
+        }
+    }
+    private func presetButtons(_ id:String) -> some View {
+        VStack(alignment:.leading) {
+            HStack {
+                Button(g3Text("Сохранить обработку…","Save processing…")) { transferPreset(id,false) }
+                Button(g3Text("Загрузить обработку…","Load processing…")) { transferPreset(id,true) }
+            }.disabled(model.running || model.busy || model.awaitingDevice)
+            if !presetNote.isEmpty { Text(presetNote).font(.caption) }
+        }
+    }
+    private func transferPreset(_ id:String,_ importing:Bool) {
+        let folder = g3ConfigDir.appendingPathComponent("presets/\(model.settings.profile ?? 0)")
+        do {
+            if importing {
+                let panel = NSOpenPanel()
+                guard panel.runModal() == .OK, let url = panel.url, !model.running, !model.busy else { return }
+                guard (try url.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? Int.max) <= 68*1024*1024 else { throw MatrixError.message("Preset exceeds 68 MB") }
+                scan()
+                let p = try PropertyListDecoder().decode(ProcessingPreset.self,from:Data(contentsOf:url))
+                model.settings = try p.applying(to:model.settings,id:id,installed:plugins,folder:folder)
+                model.commit()
+            } else {
+                let panel = NSSavePanel(); panel.nameFieldStringValue = "G3.g3fx"
+                guard panel.runModal() == .OK, let url = panel.url else { return }
+                let preset = try ProcessingPreset(model.settings,id:id,folder:folder)
+                try PropertyListEncoder().encode(preset).write(to:url,options:.atomic)
+            }
+            presetNote = g3Text("Готово","Done")
+        } catch { presetNote = String(describing:error) }
     }
 }

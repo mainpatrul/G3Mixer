@@ -53,19 +53,41 @@ final class DeepFilterProcessor {
         done.enter()
         queue.async { self.run(); self.done.leave() }
     }
-    // Audio thread: bounded copies; on contention return silence instead of waiting.
+    private var generation = 0
+    private var drySamples = 0
+    private var warming = false
+    var bypassing: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return drySamples > 0 || warming
+    }
+    // Never block Core Audio. Discard stale work on sustained overload and
+    // prime two hops before resuming so delayed speech cannot accumulate.
     func submit(_ buffer: UnsafeMutablePointer<Float>, count: Int) {
-        guard lock.try() else { buffer.update(repeating: 0, count: count); return }
-        guard count <= input.count - inCount else {
-            lock.unlock(); buffer.update(repeating: 0, count: count); return
+        guard lock.try() else { return }
+        guard drySamples == 0 else {
+            drySamples = max(0,drySamples-count)
+            lock.unlock()
+            return
         }
+        if inCount + count > 9600 || (!warming && outCount < count) {
+            generation &+= 1
+            inRead = 0; inWrite = 0; inCount = 0
+            outRead = 0; outWrite = 0; outCount = 0
+            drySamples = 96000
+            warming = true
+            lock.unlock()
+            return
+        }
+        let needsWake = inCount < 960 && inCount+count >= 960
         for i in 0..<count { input[inWrite] = buffer[i]; inWrite = (inWrite + 1) % input.count }
         inCount += count
-        let ready = min(count, outCount)
-        for i in 0..<ready { buffer[i] = output[outRead]; outRead = (outRead + 1) % output.count }
-        if ready < count { buffer.advanced(by: ready).update(repeating: 0, count: count - ready) }
-        outCount -= ready
-        lock.unlock(); wake.signal()
+        if !warming || outCount >= max(1920,count) {
+            warming = false
+            for i in 0..<count { buffer[i] = output[outRead]; outRead = (outRead + 1) % output.count }
+            outCount -= count
+        }
+        lock.unlock()
+        if needsWake { wake.signal() }
     }
     private func run() {
         let l = UnsafeMutablePointer<Float>.allocate(capacity: 480)
@@ -83,11 +105,12 @@ final class DeepFilterProcessor {
                     l[i] = input[inRead]; inRead = (inRead + 1) % input.count
                     r[i] = input[inRead]; inRead = (inRead + 1) % input.count
                 }
+                let cycle = generation
                 inCount -= 960; lock.unlock()
                 _ = runtime.process(runtime.left, l, ol)
                 _ = runtime.process(runtime.right, r, or)
                 lock.lock()
-                if output.count - outCount >= 960 {
+                if generation == cycle && output.count - outCount >= 960 {
                     for i in 0..<480 {
                         output[outWrite] = ol[i]; outWrite = (outWrite + 1) % output.count
                         output[outWrite] = or[i]; outWrite = (outWrite + 1) % output.count

@@ -15,7 +15,7 @@ enum G3Button: String {
 }
 
 enum G3Event {
-    case fader(index: Int, value: Int)          // 1...4 (5 = undecoded knob)
+    case fader(index: Int, value: Int)          // 1...4 (5 = paired rotary report)
     case button(G3Button, pressed: Bool)
     case unknown(String)
 }
@@ -79,6 +79,7 @@ final class G3HID {
             }
         }
     }
+    var onCandidate: ((UInt16,Int)->Void)?
     var onRead: ((UInt16,Int)->Void)?
     private var attached: IOHIDDevice?
     private var requestID = 0
@@ -134,8 +135,8 @@ final class G3HID {
         lastFader.removeAll()
         pending = Set(Self.reads)
         for attempt in 0...1 {
-            for (index,address) in (attempt == 0 ? Self.reads : Self.positions + [0x2058,0x205e]).enumerated() {
-                DispatchQueue.main.asyncAfter(deadline:.now()+0.94*Double(attempt)+0.04*Double(index)) { [weak self] in
+            for (index,address) in Self.reads.enumerated() {
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.88*Double(attempt)+0.04*Double(index)) { [weak self] in
                     guard let self, self.requestID == cycle, self.pending.contains(address),
                           let bytes = Self.query(address) else { return }
                     self.readsQueue.async {
@@ -146,7 +147,7 @@ final class G3HID {
                 }
             }
         }
-        DispatchQueue.main.asyncAfter(deadline:.now()+1.3) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline:.now()+1.85) { [weak self] in
             if self?.requestID == cycle { self?.pending.removeAll() }
         }
     }
@@ -198,7 +199,7 @@ final class G3HID {
             me.onDisconnect?()
         }, ctx)
 
-        IOHIDManagerScheduleWithRunLoop(m, CFRunLoopGetCurrent(), CFRunLoopMode.defaultMode.rawValue)
+        IOHIDManagerScheduleWithRunLoop(m, CFRunLoopGetCurrent(), CFRunLoopMode.commonModes.rawValue)
         let r = IOHIDManagerOpen(m, IOOptionBits(kIOHIDOptionsTypeNone))
         if r != kIOReturnSuccess {
             logLine("hid: manager open failed: \(String(r, radix: 16)) (Input Monitoring?)")
@@ -254,6 +255,12 @@ final class G3HID {
                 // Arena 3.3.2 DeviceFaderSync reads 202e + 3*i. The preceding
                 // register is the software target and must not defeat pickup.
                 if idx <= 4 && Int(addr) != 0x202e + 3 * (idx - 1) { continue }
+                if idx == 5 {
+                    // The Windows trace contains 58 paired absolute reports. Ignore lone writes.
+                    guard addr == 0x203a, value <= 100, words.count == 4,
+                          words[2] == 0x2039, words[3] == value else { continue }
+                }
+                guard value <= 100 else { continue }
                 if polling == addr { polling = nil }
                 pending.remove(addr)
                 let v = min(100, Int(value))
@@ -270,6 +277,9 @@ final class G3HID {
             } else if g3StateAddresses.contains(addr) {
                 // state mirrors (button LED state etc.) — not interesting
             } else {
+                if (0x2000...0x20ff).contains(addr), !Self.reads.contains(addr), value == 1 || value == 2 {
+                    onCandidate?(addr,Int(value))
+                }
                 unknown.append(String(format: "0x%04x=%d", addr, value))
             }
 
@@ -279,4 +289,20 @@ final class G3HID {
         }
     }
 
+}
+
+// Learn only unknown, checksum-validated notifications. Require two complete cycles.
+struct EncoderLearner {
+    private var down:UInt16?
+    private var prior:UInt16?
+    mutating func released(_ address:UInt16,_ value:Int) -> Bool {
+        if value == 2 { down = address; return false }
+        defer { down = nil }
+        return value == 1 && down == address
+    }
+    mutating func accept(_ address:UInt16,_ value:Int) -> Bool {
+        guard released(address,value) else { return false }
+        defer { prior = address }
+        return prior == address
+    }
 }

@@ -1,9 +1,59 @@
 import Foundation
+import AVFoundation
 
 @main struct MatrixTests {
     static func main() throws {
         func check(_ actual: [Float], _ expected: Float) {
             precondition(actual.allSatisfy { abs($0 - expected) < 0.00001 }, "wrong mix: \(actual.prefix(4)), expected \(expected)")
+        }
+        do {
+            var learner = EncoderLearner()
+            precondition(!learner.accept(0x2070,1))
+            precondition(!learner.accept(0x2070,2) && !learner.accept(0x2070,1))
+            precondition(!learner.accept(0x2070,2) && learner.accept(0x2070,1))
+            precondition(!learner.released(0x2070,1))
+            let analyzer = ChannelAnalyzer()
+            analyzer.select("music")
+            for n in 0..<4096 {
+                let x = Float(sin(2 * Double.pi * 1000 * Double(n) / 48000))
+                analyzer.push((x,x))
+            }
+            let amplitudes = ChannelAnalyzer.measure(analyzer.snapshot())
+            precondition(amplitudes[5] > 0.99 && amplitudes[4] < 0.001)
+            let processor = StripProcessor()
+            var o = StripOptions(duck:18,duckEnabled:false)
+            processor.configure(o)
+            for _ in 0..<1000 { precondition(processor.process((1,1),mic:1).0 == 1) }
+            o.duckEnabled = true; o.attackMS = 1; o.releaseMS = 20; o.sensitivity = -20
+            processor.configure(o)
+            for _ in 0..<1000 { precondition(processor.process((1,1),mic:0.01).0 == 1) }
+            for _ in 0..<480 { _ = processor.process((1,1),mic:0.5) }
+            precondition(processor.process((1,1),mic:0).0 < 0.13)
+            for _ in 0..<18000 { _ = processor.process((1,1),mic:0) }
+            precondition(processor.process((1,1),mic:0).0 > 0.99)
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
+            defer { try? FileManager.default.removeItem(at:root) }
+            let url = root.appendingPathComponent("profile.json")
+            var test = MatrixSettings()
+            try MatrixSettings.writeSnapshot(JSONEncoder().encode(test),to:url)
+            let path = root.appendingPathComponent("Test.vst3")
+            try Data().write(to:path)
+            o.chain = [Insert(path:path.path,wet:0.5),Insert(path:path.path,bypass:true)]
+            test.strips = ["music":o]
+            try MatrixSettings.writeSnapshot(JSONEncoder().encode(test),to:url)
+            try Data("bad".utf8).write(to:url)
+            precondition(MatrixSettings.readSnapshot(url) == nil && MatrixSettings.readSnapshot(MatrixSettings.previous(url)) != nil)
+            let preset = try ProcessingPreset(test,id:"music",folder:root)
+            let copy = try preset.applying(to:test,id:"new",installed:[path.path],folder:root)
+            precondition(copy.strips?["new"]?.effects.count == 2 && copy.strips?["new"]?.effects.last?.bypass == true)
+            let data = try ProfileArchive.pack(test,root:root)
+            let unpacked = try ProfileArchive.unpack(data,into:0,installed:[path.path],root:root)
+            precondition(unpacked.strips?["music"]?.effects.first?.wet == 0.5)
+            let startTime = ProcessInfo.processInfo.systemUptime
+            var bench:Float = 0
+            for _ in 0..<480000 { bench += processor.process((0.2,0.2),mic:0.1).0 }
+            print("PASS encoder learning, spectrum, ducking, checkpoint, FX chain. 10s stereo strip ms:",(ProcessInfo.processInfo.systemUptime-startTime)*1000,bench)
         }
         let engine = MatrixEngine()
         let mic = [Float](repeating: 0.1, count: 960)
@@ -16,6 +66,42 @@ import Foundation
         s.addChannel("com.test.music",on:.headphone)
         out = engine.testProcess([mic, pc2, music], names: ["mic", "pc2", "com.test.music"], value: s)
         check(out[0], 0.5); check(out[1], 0.5); check(out[2], 0.1)
+        check(out[3], 0)
+        do {
+            var v = s
+            v.pc2OutputSource = MixBus.stream.rawValue
+            let e = MatrixEngine()
+            func block(_ allowed:Bool = true) -> [[Float]] {
+                e.testProcess([mic,pc2,music],names:["mic","pc2","com.test.music"],value:v,monitor:true,allowed:allowed)
+            }
+            check(block(false)[3],0)
+            check(block()[3],0.3)
+            v.pc2OutputSource = -1
+            check(block()[3],0.1)
+            v.editRoute("mic",.chat) { $0.muted = true }
+            check(block()[3],0)
+            v.strips = ["com.test.music":StripOptions(delay:10)]
+            check(block()[1],0.2)
+            check(block()[1],0.5)
+            v.strips = ["com.test.music":StripOptions(duck:20)]
+            let ducked = block()
+            precondition(ducked[1].last! < 0.36)
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:false)
+            defer { try? FileManager.default.removeItem(at:folder) }
+            try e.startStems(folder)
+            _ = block()
+            precondition(!e.stemError)
+            e.stopStems()
+            let dir = try FileManager.default.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil)[0]
+            let files = try FileManager.default.contentsOfDirectory(at:dir,includingPropertiesForKeys:nil)
+            precondition(files.count == 4)
+            for url in files {
+                let file = try AVAudioFile(forReading:url)
+                precondition(file.length == 480 && file.fileFormat.channelCount == 2)
+            }
+            print("PC-2 mix-minus, blocked output, XLR mute, delay, ducking and WAV tracks OK")
+        }
         out = engine.testProcess([mic, pc2], names: ["mic", "pc2"], value: s, monitor: true)
         check(out[0], 0); check(out[1], 0.2); check(out[2], 0.1)
         s.monitorBus = .chat
@@ -47,6 +133,11 @@ import Foundation
         limits.setSourceGainDB("pc2",12)
         out = engine.testProcess([[Float](repeating:0.6,count:960)],names:["pc2"],value:limits)
         check(out[0],0.7079)
+        limits.setSourceGainDB("pc2",60)
+        precondition(limits.route("pc2",.headphone).gainDB == 48)
+        check(engine.testProcess([pc2],names:["pc2"],value:limits)[0],0.7079)
+        limits.setSourceGainDB("pc2",-55)
+        precondition(limits.route("pc2",.headphone).gainDB == -48)
         limits.importLighting([0x2022:1,0x2024:4,0x203b:2,0x203c:4,0x2023:64])
         precondition(limits.ringEffect == 4 && limits.brightness == 64 && limits.lights?["3"] == 5 && limits.lights?["4"] == 2)
         print("PASS gain ceiling, ring, brightness and inverse mute palettes")

@@ -9,7 +9,7 @@ struct MatrixRoute: Codable, Equatable {
     var level: Float = 1
     var muted: Bool = false
     var gainDB: Float = 0
-    var gain: Float { muted ? 0 : max(0, min(1, level)) * pow(10, max(-60, min(12, gainDB)) / 20) }
+    var gain: Float { muted ? 0 : max(0, min(1, level)) * pow(10, max(-60, min(48, gainDB)) / 20) }
 }
 
 struct MixerShortcut: Codable {
@@ -19,6 +19,9 @@ struct MixerShortcut: Codable {
     func matches(_ other:Self) -> Bool { code == other.code && flags == other.flags }
 }
 struct MatrixSettings: Codable {
+    var strips: [String:StripOptions]?
+    var pc2OutputSource: Int?
+    var reactive: Bool?
     var shortcuts: [Int:MixerShortcut]?
     var globalKeys: Bool?
     var bypassAll: Bool?
@@ -26,6 +29,8 @@ struct MatrixSettings: Codable {
     var assignments: [String: String]?
     var useRouter: Bool?
     var automaticOutput: Bool?
+    var encoderBus: Int? // -1 follows the active bus. nil is disabled.
+    var followPhysical: Bool?
     var wheelBus: Int?
     // Reserve pair zero for unassigned clients. Never share a pair between independent strips.
     var routerSources: [String] {
@@ -303,11 +308,11 @@ struct MatrixSettings: Codable {
         routes[source] = r
     }
     // Arena 3.3.2's setChannelGainDb updates this source in all three buses.
-    // Retain our existing -60...12 dB limits until its peak-dependent gain cap is ported.
+    // New edits use Arena’s range. Older routes below -48 dB retain their trim.
     // Old per-bus values are preserved on load; only an explicit gain edit synchronizes them.
     mutating func setSourceGainDB(_ source: String, _ decibels: Float) {
         guard decibels.isFinite else { return }
-        let value = max(-60, min(12, decibels))
+        let value = max(-48, min(48, decibels))
         for bus in MixBus.allCases {
             var r = route(source, bus)
             r.gainDB = value
@@ -316,8 +321,28 @@ struct MatrixSettings: Codable {
     }
     static let url = g3ConfigDir.appendingPathComponent("matrix-v1.json")
     static func profileURL(_ i: Int) -> URL { g3ConfigDir.appendingPathComponent("profile-\(i).json") }
+    static func previous(_ target:URL) -> URL { target.appendingPathExtension("backup") }
+    static func readSnapshot(_ url:URL) -> Self? {
+        guard let data = try? Data(contentsOf:url), let s = try? JSONDecoder().decode(Self.self,from:data),
+              s.slots.count == 4, s.pads.count == 4, (0...2).contains(s.profile ?? 0),
+              (s.dynamics?.bands.count ?? 10) == 10, s.strips?.values.allSatisfy({ $0.dynamics.bands.count == 10 }) != false
+        else { return nil }
+        return s
+    }
+    static func writeSnapshot(_ data:Data,to url:URL) throws {
+        let backup = previous(url)
+        if let old = try? Data(contentsOf:url), old != data, readSnapshot(url) != nil {
+            if let date = try? backup.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate,
+               Date().timeIntervalSince(date) < 300 { /* retain a checkpoint across slider edits */ }
+            else { try? old.write(to:backup,options:.atomic) }
+        }
+        try data.write(to:url,options:.atomic)
+    }
     static func load(_ index: Int? = nil) -> MatrixSettings {
-        guard let d = try? Data(contentsOf: index.map(profileURL) ?? url), let s = try? JSONDecoder().decode(Self.self, from: d), s.slots.count == 4, s.pads.count == 4 else { var fresh = Self(); fresh.migrateTabs(); return fresh }
+        let target = index.map(profileURL) ?? url
+        guard let s = readSnapshot(target) ?? readSnapshot(previous(target)) else {
+            var fresh = Self(); fresh.migrateTabs(); return fresh
+        }
         var updated = s
         updated.migrateTabs()
         if updated.inserts == nil, let old = updated.vstPath {
@@ -327,7 +352,7 @@ struct MatrixSettings: Codable {
     }
     func save() {
         try? FileManager.default.createDirectory(at: g3ConfigDir, withIntermediateDirectories: true)
-        if let d = try? JSONEncoder().encode(self) { try? d.write(to: Self.url, options: .atomic); try? d.write(to: Self.profileURL(profile ?? 0), options: .atomic) }
+        if let d = try? JSONEncoder().encode(self) { try? Self.writeSnapshot(d,to:Self.url); try? Self.writeSnapshot(d,to:Self.profileURL(profile ?? 0)) }
     }
 }
 
@@ -416,7 +441,7 @@ extension MatrixSettings {
         let error = MatrixError.message("Неверная конфигурация Pro Router")
         guard data.count <= 4_194_304 else { throw error }
         let map = try JSONDecoder().decode(MixerRouting.self,from:data)
-        func valid(_ r:MatrixRoute) -> Bool { (0...1).contains(r.level) && (-60...12).contains(r.gainDB) }
+        func valid(_ r:MatrixRoute) -> Bool { (0...1).contains(r.level) && (-60...48).contains(r.gainDB) }
         func sourceID(_ id:String) -> Bool {
             !id.isEmpty && id.utf8.count < 256 && !id.hasPrefix("return:") && !id.contains("/") && !id.contains("\0")
         }
@@ -427,7 +452,7 @@ extension MatrixSettings {
               map.assignments.allSatisfy({ sourceID($0.key) && $0.key != "mic" && !Self.channels.contains($0.key) && Self.channels.contains($0.value) }),
               map.inputs.allSatisfy({ sourceID($0.key) && (0...1).contains($0.value) }),
               map.routes.allSatisfy({ sourceID($0.key) && $0.value.count == 3 && $0.value.allSatisfy(valid) }),
-              map.masters.values.allSatisfy(valid) else { throw error }
+              map.masters.values.allSatisfy({ valid($0) && $0.gainDB <= 12 }) else { throw error }
         var result = self
         result.assignments = map.assignments
         result.inputLevels = map.inputs

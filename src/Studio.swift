@@ -124,3 +124,139 @@ struct StudioChain: Codable {
         return (list,chain.bypass)
     }
 }
+
+struct StripOptions: Codable {
+    var name = ""
+    var color = 0
+    var delay = 0
+    var duck = 0
+    var dynamics = Dynamics()
+    var plugin: Insert?
+    var chain: [Insert]?
+    var effects:[Insert] { chain ?? plugin.map { [$0] } ?? [] }
+    var duckEnabled:Bool?
+    var sensitivity:Int?
+    var attackMS:Int?
+    var releaseMS:Int?
+    var ducks:Bool { duckEnabled ?? (duck > 0) }
+    func validatedForImport() -> Self {
+        var s = self
+        s.plugin = nil
+        s.chain = nil
+        s.sensitivity = max(-60,min(-10,sensitivity ?? -32))
+        s.attackMS = max(1,min(250,attackMS ?? 10))
+        s.releaseMS = max(20,min(2000,releaseMS ?? 180))
+        s.name = String(name.prefix(48))
+        s.delay = min(500,max(0,delay))
+        s.duck = min(30,max(0,duck))
+        s.dynamics.bands = dynamics.bands.count == 10 ? dynamics.bands.map { min(12,max(-12,$0)) } : Dynamics().bands
+        s.dynamics.gateDB = max(-80,min(-15,dynamics.gateDB))
+        s.dynamics.threshold = max(-60,min(0,dynamics.threshold))
+        s.dynamics.ceiling = max(-18,min(0,dynamics.ceiling))
+        s.dynamics.ratio = max(1,min(20,dynamics.ratio))
+        return s
+    }
+}
+
+final class StripProcessor {
+    private let dsp = MicDSP()
+    private var delay = [SIMD2<Float>]()
+    private var cursor = 0
+    private var threshold:Float = 0.025, attack:Float = 0.002, release:Float = 0.00012
+    private var hold = 0
+    private var attenuation:Float = 1, gain:Float = 1
+    func configure(_ options:StripOptions) {
+        dsp.configure(options.dynamics)
+        let safe = options.validatedForImport()
+        attenuation = options.ducks ? powf(10,-Float(safe.duck)/20) : 1
+        threshold = powf(10,Float(safe.sensitivity ?? -32)/20)
+        attack = 1-expf(-1/(48*Float(safe.attackMS ?? 10)))
+        release = 1-expf(-1/(48*Float(safe.releaseMS ?? 180)))
+        if !options.ducks { gain = 1; hold = 0 }
+        let count = min(500,max(0,options.delay))*48
+        if delay.count != count {
+            delay = Array(repeating:.zero,count:count)
+            cursor = 0
+        }
+    }
+    func process(_ pair:(Float,Float), mic:Float) -> (Float,Float) {
+        let p = dsp.apply(pair)
+        var x = SIMD2<Float>(p.0,p.1)
+        if !delay.isEmpty {
+            swap(&delay[cursor], &x)
+            cursor = (cursor+1) % delay.count
+        }
+        if attenuation < 1 && mic > threshold { hold = 9600 } else if hold > 0 { hold -= 1 }
+        let target:Float = hold > 0 ? attenuation : 1
+        gain += (target-gain)*(target < gain ? attack : release)
+        return (x.x*gain,x.y*gain)
+    }
+}
+
+// Capture only the channel being inspected. Frequency analysis runs off the IO thread.
+final class ChannelAnalyzer {
+    private(set) var selected:String?
+    private var ring = [Float](repeating:0,count:4096)
+    private var head = 0
+    func clear() { head = 0; ring = Array(repeating:0,count:4096) }
+    func select(_ key:String?) { if key != selected { selected = key; clear() } }
+    func push(_ x:(Float,Float)) {
+        ring[head] = (x.0+x.1)*0.5
+        head = (head+1) & 4095
+    }
+    func snapshot() -> [Float] {
+        guard selected != nil else { return [] }
+        return Array(ring[head...]) + ring[..<head]
+    }
+    private static let window = (0..<4096).map { Float(0.5-0.5*cos(2 * Double.pi * Double($0)/4095)) }
+    static func measure(_ samples:[Float]) -> [Float] {
+        guard samples.count == window.count else { return [] }
+        return MicDSP.hz.map { hz in
+            let c = 2*cos(2*Double.pi*Double(hz)/48000)
+            var a = 0.0, b = 0.0
+            for i in samples.indices {
+                let t = Double(samples[i]*window[i]) + c*a - b
+                b = a; a = t
+            }
+            let power = max(0,a*a+b*b-c*a*b)
+            return min(1,Float(sqrt(power)/1024))
+        }
+    }
+}
+
+struct ProcessingPreset:Codable {
+    let version:Int
+    let controls:StripOptions
+    let chain:Data
+    let gate:Bool?
+    let highPass:Bool?
+    init(_ value:MatrixSettings, id:String, folder:URL) throws {
+        version = 1
+        var item = value.strips?[id] ?? StripOptions()
+        var fx = value
+        if id == "mic" { item.dynamics = value.dynamics ?? Dynamics() }
+        else { fx.inserts = item.effects; fx.bypassAll = false }
+        gate = id == "mic" ? value.gate : nil
+        highPass = id == "mic" ? value.highPass : nil
+        item.name = ""; item.color = 0
+        controls = item.validatedForImport()
+        chain = try StudioChain(fx,folder:folder).data()
+    }
+    func applying(to value:MatrixSettings,id:String,installed:[String],folder:URL) throws -> MatrixSettings {
+        guard version == 1, (id == "mic") == (gate != nil) else { throw MatrixError.message("Incompatible channel preset") }
+        var result = value
+        var item = controls.validatedForImport()
+        let old = value.strips?[id]
+        item.name = old?.name ?? ""; item.color = old?.color ?? 0
+        let (list,bypass) = try StudioChain.restore(chain,installed:installed,folder:folder)
+        if id == "mic" {
+            result.inserts = list; result.bypassAll = bypass
+            result.gate = gate ?? false; result.highPass = highPass ?? false
+            result.dynamics = item.dynamics
+            item.dynamics = Dynamics(); item.duck = 0; item.duckEnabled = false
+        } else { item.chain = list }
+        var table = result.strips ?? [:]
+        table[id] = item; result.strips = table
+        return result
+    }
+}

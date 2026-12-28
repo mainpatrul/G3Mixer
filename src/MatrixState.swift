@@ -164,7 +164,15 @@ struct MatrixSettings: Codable {
         !sourceID.isEmpty && channels(on:bus).contains { source(for:$0) == sourceID }
     }
     // Preserve the personal controls. Only import audible legacy sends into broadcast tabs.
+    // Hardware XLR gain is upstream of the mixer. Discard legacy software
+    // boosts without changing the mix's fader, mute or master controls.
+    mutating func clearLegacyXLRGain() {
+        guard var mic = routes["mic"] else { return }
+        for i in mic.indices { mic[i].gainDB = 0 }
+        routes["mic"] = mic
+    }
     mutating func migrateTabs() {
+        clearLegacyXLRGain()
         for bus in MixBus.allCases where layouts?[bus.rawValue]?.count != 4 {
             var row = slots
             if bus != .headphone {
@@ -294,7 +302,11 @@ struct MatrixSettings: Codable {
     }
     func route(_ source: String, _ bus: MixBus) -> MatrixRoute {
         if source.hasPrefix("return:") { return MatrixRoute(level: 0) }
-        if let r = routes[source], r.count == 3 { return r[bus.rawValue] }
+        if let r = routes[source], r.count == 3 {
+            var route = r[bus.rawValue]
+            if source == "mic" { route.gainDB = 0 }
+            return route
+        }
         if Self.channels.contains(source) {
             // New groups are private until explicitly sent to Stream or Chat.
             return MatrixRoute(level: bus == .headphone ? 1 : 0)
@@ -311,7 +323,7 @@ struct MatrixSettings: Codable {
     // New edits use Arena’s range. Older routes below -48 dB retain their trim.
     // Old per-bus values are preserved on load; only an explicit gain edit synchronizes them.
     mutating func setSourceGainDB(_ source: String, _ decibels: Float) {
-        guard decibels.isFinite else { return }
+        guard source != "mic", decibels.isFinite else { return }
         let value = max(-48, min(48, decibels))
         for bus in MixBus.allCases {
             var r = route(source, bus)
@@ -457,6 +469,7 @@ extension MatrixSettings {
         result.assignments = map.assignments
         result.inputLevels = map.inputs
         result.routes = map.routes
+        result.clearLegacyXLRGain()
         result.masters = map.masters
         result.solos = map.solos
         result.links = map.links

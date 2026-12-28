@@ -32,19 +32,47 @@ enum VirtualChannels {
         guard let id = number(1,kAudioHardwarePropertyDefaultOutputDevice), id != 0 else { return nil }
         return uid(id,kAudioDevicePropertyDeviceUID)
     }
-    static func fallback() -> Bool {
+    struct OutputCandidate {
+        let id: UInt32
+        let uid: String
+        let name: String
+        let transport: UInt32
+    }
+    static func destinations(current: String, previous: String?, available: [OutputCandidate]) -> [UInt32] {
+        guard uids.contains(current) else { return [] }
+        let physical = available.filter { !uids.contains($0.uid) }
+        let g3 = physical.first { $0.transport == kAudioDeviceTransportTypeUSB && $0.name == "G3" }
+        let prior = physical.first { $0.uid == previous }
+        let builtIn = physical.first { $0.transport == kAudioDeviceTransportTypeBuiltIn }
+        var result = [UInt32]()
+        for device in [g3, prior, builtIn].compactMap({ $0 }) where !result.contains(device.id) {
+            result.append(device.id)
+        }
+        return result
+    }
+    static func fallback(previous: String? = nil) -> Bool {
         guard let current = output(), uids.contains(current) else { return true }
-        let devices = ids(kAudioHardwarePropertyDevices)
-        let speakers = devices.first { id in
-            guard number(id,kAudioDevicePropertyTransportType) == kAudioDeviceTransportTypeBuiltIn,
-                  number(id,kAudioDevicePropertyDeviceIsAlive) == 1 else { return false }
+        let available = ids(kAudioHardwarePropertyDevices).compactMap { id -> OutputCandidate? in
+            guard number(id,kAudioDevicePropertyDeviceIsAlive) == 1,
+                  let deviceUID = uid(id,kAudioDevicePropertyDeviceUID),
+                  let transport = number(id,kAudioDevicePropertyTransportType) else { return nil }
             var a = address(kAudioDevicePropertyStreams), n:UInt32 = 0
             a.mScope = kAudioDevicePropertyScopeOutput
-            return AudioObjectGetPropertyDataSize(id,&a,0,nil,&n) == noErr && n > 0
+            guard AudioObjectGetPropertyDataSize(id,&a,0,nil,&n) == noErr, n > 0 else { return nil }
+            return OutputCandidate(id:id, uid:deviceUID, name:uid(id,kAudioObjectPropertyName) ?? "", transport:transport)
         }
-        guard var id = speakers, output() == current else { return output() != current }
-        var a = address(kAudioHardwarePropertyDefaultOutputDevice)
-        return AudioObjectSetPropertyData(1,&a,0,nil,4,&id) == noErr
+        for var id in destinations(current:current, previous:previous, available:available) {
+            guard let target = uid(id,kAudioDevicePropertyDeviceUID) else { continue }
+            guard output() == current else { return true }
+            var a = address(kAudioHardwarePropertyDefaultOutputDevice)
+            guard AudioObjectSetPropertyData(1,&a,0,nil,4,&id) == noErr else { continue }
+            // Wait for HAL to switch before removing the virtual endpoint.
+            for _ in 0..<40 {
+                if let selected = output(), selected == target || !uids.contains(selected) { return true }
+                Thread.sleep(forTimeInterval:0.02)
+            }
+        }
+        return false
     }
     @discardableResult static func publish(_ enabled:Bool) -> Bool {
         if !enabled { _ = fallback() }

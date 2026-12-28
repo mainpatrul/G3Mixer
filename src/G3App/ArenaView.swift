@@ -2066,6 +2066,17 @@ struct ArenaView: View {
             }.padding(12)
         }.frame(width:255,height:340).preferredColorScheme(.dark)
     }
+    private var xlrMonitor: some View {
+        Toggle("Monitor", isOn: Binding(
+            get: { model.hardwareMonitor == true },
+            set: { model.setControl(0x2058, $0 ? 1 : 0) }
+        ))
+        .toggleStyle(.switch).controlSize(.small).font(.caption)
+        .disabled(!model.hostActive || model.busy || model.updatingControl || model.hardwareMonitor == nil)
+        .help(g3Text("Прямой мониторинг G3. Фейдер не меняет громкость прямого сигнала в наушниках.",
+                     "G3 direct monitoring. The fader does not affect the direct headphone signal."))
+    }
+
     private func strip(_ key: String) -> some View {
         let id = model.settings.source(for:key)
         let position = channels.firstIndex(of:key) ?? 0
@@ -2106,14 +2117,18 @@ struct ArenaView: View {
                     }).disabled(id.isEmpty || r.muted)
                 stereoMeter(id)
             }.frame(height:108).padding(.vertical,10).opacity(id.isEmpty ? 0.3 : 1)
-            HStack {
-                Text("Gain").foregroundStyle(.secondary).help(g3Text("Все миксы · −48…+48 дБ","All mixes · −48…+48 dB"))
-                GainField(value: Binding(
-                    get: { model.settings.route(id, model.bus).gainDB },
-                    set: { model.setSourceGainDB(id, $0) }
-                )).id(id).frame(width: 44)
-                Text("dB")
-            }.font(.caption).disabled(id.isEmpty)
+            if id == "mic" {
+                xlrMonitor
+            } else {
+                HStack {
+                    Text("Gain").foregroundStyle(.secondary).help(g3Text("Все миксы · −48…+48 дБ","All mixes · −48…+48 dB"))
+                    GainField(value: Binding(
+                        get: { model.settings.route(id, model.bus).gainDB },
+                        set: { model.setSourceGainDB(id, $0) }
+                    )).id(id).frame(width: 44)
+                    Text("dB")
+                }.font(.caption).disabled(id.isEmpty)
+            }
             HStack(spacing:5) {
                 Button {
                     model.settings.solo(id,model.bus)
@@ -2465,12 +2480,16 @@ struct ArenaView: View {
             Slider(value: Binding(get: { Double(model.settings.route(source, model.bus).level) }, set: { x in model.setLevelFromUI(source, Float(x)) }), in: 0...1).disabled(r.muted)
             Text("\(Int(r.level * 100))").monospacedDigit().frame(width: 28)
             Toggle("Mute", isOn: Binding(get: { model.settings.route(source, model.bus).muted }, set: { x in model.change(source) { $0.muted = x } }))
-            GainField(value: Binding(
-                get: { model.settings.route(source, model.bus).gainDB },
-                set: { model.setSourceGainDB(source, $0) }
-            )).id(source).frame(width: 46)
-                .help(g3Text("Усиление во всех миксах · −48…+48 дБ","Gain across all mixes · −48…+48 dB"))
-            Text("dB").font(.caption)
+            if source == "mic" {
+                xlrMonitor
+            } else {
+                GainField(value: Binding(
+                    get: { model.settings.route(source, model.bus).gainDB },
+                    set: { model.setSourceGainDB(source, $0) }
+                )).id(source).frame(width: 46)
+                    .help(g3Text("Усиление во всех миксах · −48…+48 дБ","Gain across all mixes · −48…+48 dB"))
+                Text("dB").font(.caption)
+            }
         }.disabled(source.isEmpty)
     }
 }

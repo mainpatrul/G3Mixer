@@ -1,8 +1,25 @@
 import Foundation
 import AVFoundation
+import CoreAudio
 
 @main struct MatrixTests {
     static func main() throws {
+        do {
+            typealias Device = VirtualChannels.OutputCandidate
+            let speakers = Device(id:1,uid:"mac",name:"Speakers",transport:kAudioDeviceTransportTypeBuiltIn)
+            let pc2 = Device(id:2,uid:"pc2",name:"G3 PC-2",transport:kAudioDeviceTransportTypeUSB)
+            let main = Device(id:3,uid:"usb",name:"G3",transport:kAudioDeviceTransportTypeUSB)
+            let other = Device(id:4,uid:"other",name:"Headset",transport:kAudioDeviceTransportTypeUSB)
+            let available = [speakers,pc2,main,other]
+            for current in VirtualChannels.uids {
+                precondition(VirtualChannels.destinations(current:current,previous:"mac",available:available) == [3,1])
+                precondition(VirtualChannels.destinations(current:current,previous:nil,available:available) == [3,1])
+            }
+            precondition(VirtualChannels.destinations(current:"other",previous:"mac",available:available).isEmpty)
+            precondition(VirtualChannels.destinations(current:VirtualChannels.router,previous:"other",available:[pc2,speakers,other]) == [4,1])
+            precondition(VirtualChannels.destinations(current:VirtualChannels.router,previous:"usb",available:[speakers]) == [1])
+            print("PASS exit to main G3, preserve manual output, fallback after unplug")
+        }
         func check(_ actual: [Float], _ expected: Float) {
             precondition(actual.allSatisfy { abs($0 - expected) < 0.00001 }, "wrong mix: \(actual.prefix(4)), expected \(expected)")
         }
@@ -121,24 +138,21 @@ import AVFoundation
             let direct = play()
             check(direct[0],0.2); check(direct[1],0.3); check(direct[2],0.1); check(direct[3],0.1)
             e.directMonitoring(false)
-            v.setSourceGainDB("mic",12)
-            let boosted = Float(0.1)*powf(10,12/20)
-            let mixed = play()
-            check(mixed[0],0.2+boosted); check(mixed[1],0.2+boosted)
-            check(mixed[2],boosted); check(mixed[3],boosted)
-            e.directMonitoring(true)
-            let hardware = play()
-            check(hardware[0],0.2)
-            for i in 1...3 { precondition(hardware[i] == mixed[i]) }
-            e.directMonitoring(false)
-            v.editRoute("mic",.stream) { $0.muted = true }
-            check(play()[0],0.2)
-            for bus in MixBus.allCases { v.set("mic",bus,MatrixRoute(level:1)) }
-            v.setSourceGainDB("mic",12)
+            for bus in MixBus.allCases { v.set("mic",bus,MatrixRoute(level:1,gainDB:12)) }
             v.monitorBus = .headphone
             let equal = e.testProcess([mic],names:["mic"],value:v,monitor:true,allowed:true)
-            for i in 0...2 { check(equal[i],boosted) }
-            print("PASS shared XLR +12 dB, direct monitor exclusion, mute, stream/chat/PC-2 isolation")
+            for i in 0...2 { check(equal[i],0.1) }
+            v.migrateTabs()
+            precondition(v.routes["mic"]?.allSatisfy { $0.gainDB == 0 } == true)
+            v.setSourceGainDB("mic",12)
+            precondition(v.routes["mic"]?.allSatisfy { $0.gainDB == 0 } == true)
+            let stereo = (0..<480).flatMap { _ in [Float(0.7),Float(-0.2)] }
+            let raw = e.testProcess([stereo],names:["mic"],value:v,monitor:true,allowed:true)
+            for i in 0...2 { precondition(raw[i] == stereo) }
+            v.editRoute("mic",.headphone) { $0.level = 0.5 }
+            let half = e.testProcess([mic],names:["mic"],value:v,monitor:true,allowed:true)
+            check(half[0],0.05); check(half[1],0.1); check(half[2],0.1)
+            print("PASS unboosted stereo XLR, legacy trim removal, independent faders and direct monitor isolation")
         }
         s.monitorBus = .headphone
         s.set("pc2", .stream, MatrixRoute(level: 0.25))
@@ -163,11 +177,11 @@ import AVFoundation
         out = engine.testProcess([[Float](repeating: .nan, count: 960)], names: ["pc2"], value: s)
         check(out[0], 0); check(out[1], 0); check(out[2], 0)
         var reset = MatrixSettings()
-        reset.setSourceGainDB("mic", 10)
-        reset.setSourceGainDB("mic", 0)
+        reset.setSourceGainDB("pc2", 10)
+        reset.setSourceGainDB("pc2", 0)
         let restoredGain = try! JSONDecoder().decode(MatrixSettings.self, from: JSONEncoder().encode(reset))
-        precondition(MixBus.allCases.allSatisfy { restoredGain.route("mic", $0).gainDB == 0 })
-        print("PASS microphone +10 to 0 dB across all mixes after reload")
+        precondition(MixBus.allCases.allSatisfy { restoredGain.route("pc2", $0).gainDB == 0 })
+        print("PASS PC-2 +10 to 0 dB across all mixes after reload")
         var limits = MatrixSettings()
         limits.setSourceGainDB("pc2",12)
         out = engine.testProcess([[Float](repeating:0.6,count:960)],names:["pc2"],value:limits)

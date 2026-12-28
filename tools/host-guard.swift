@@ -47,8 +47,7 @@ private struct OutputLease {
     func restore() -> Bool {
         guard let previous, !dry else { return true }
         guard current() == "G3Router_UID" else { return true }
-        if !VirtualChannels.uids.contains(previous), select(previous) { return true }
-        return VirtualChannels.fallback()
+        return VirtualChannels.fallback(previous: previous)
     }
 }
 

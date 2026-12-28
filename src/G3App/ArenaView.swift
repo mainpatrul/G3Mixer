@@ -1226,6 +1226,32 @@ private struct SlotBounds: PreferenceKey {
     }
 }
 
+// Keep partially typed numbers intact while live meters refresh the strip.
+private struct GainField: View {
+    @Binding var value: Float
+    @State private var draft: String?
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        TextField("dB", text: Binding(
+            get: { draft ?? value.formatted(.number.grouping(.never)) },
+            set: { text in
+                draft = text
+                let number = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: ",", with: ".")
+                    .replacingOccurrences(of: "−", with: "-")
+                guard let gain = Float(number), gain.isFinite else { return }
+                value = gain
+            }
+        ))
+        .focused($focused)
+        .onSubmit { draft = nil; focused = false }
+        .onChange(of: focused) { _, active in
+            if !active { draft = nil }
+        }
+    }
+}
+
 struct ArenaView: View {
     @ObservedObject var model: ArenaController
     init(model: ArenaController = ArenaController()) { self.model = model }
@@ -2082,7 +2108,10 @@ struct ArenaView: View {
             }.frame(height:108).padding(.vertical,10).opacity(id.isEmpty ? 0.3 : 1)
             HStack {
                 Text("Gain").foregroundStyle(.secondary).help(g3Text("Все миксы · −48…+48 дБ","All mixes · −48…+48 dB"))
-                TextField("dB",value:Binding(get:{r.gainDB},set:{model.setSourceGainDB(id,$0)}),format:.number).frame(width:44)
+                GainField(value: Binding(
+                    get: { model.settings.route(id, model.bus).gainDB },
+                    set: { model.setSourceGainDB(id, $0) }
+                )).id(id).frame(width: 44)
                 Text("dB")
             }.font(.caption).disabled(id.isEmpty)
             HStack(spacing:5) {
@@ -2441,7 +2470,10 @@ struct ArenaView: View {
             Slider(value: Binding(get: { Double(model.settings.route(source, model.bus).level) }, set: { x in model.setLevelFromUI(source, Float(x)) }), in: 0...1).disabled(r.muted)
             Text("\(Int(r.level * 100))").monospacedDigit().frame(width: 28)
             Toggle("Mute", isOn: Binding(get: { model.settings.route(source, model.bus).muted }, set: { x in model.change(source) { $0.muted = x } }))
-            TextField("dB", value: Binding(get: { model.settings.route(source, model.bus).gainDB }, set: { model.setSourceGainDB(source, $0) }), format: .number).frame(width: 46)
+            GainField(value: Binding(
+                get: { model.settings.route(source, model.bus).gainDB },
+                set: { model.setSourceGainDB(source, $0) }
+            )).id(source).frame(width: 46)
                 .help(g3Text("Усиление во всех миксах · −48…+48 дБ","Gain across all mixes · −48…+48 dB"))
             Text("dB").font(.caption)
         }.disabled(source.isEmpty)

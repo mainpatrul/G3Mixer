@@ -75,7 +75,6 @@ final class MatrixEngine {
     private var topologyErrors = 0
     private var monitoring = false
     private var directMic = false
-    private var monitorTrim:Float = 1
     func directMonitoring(_ on:Bool) {
         lock.lock(); directMic = on; lock.unlock()
     }
@@ -317,7 +316,6 @@ final class MatrixEngine {
         lock.lock()
         defer { lock.unlock() }
         settings = value
-        monitorTrim = powf(10,Float(min(12,max(-12,value.monitorTrimDB ?? 3)))/20)
         for (raw,_,_) in inputs {
             let key = value.source(for:raw)
             if let opt = value.strips?[key], opt.delay != 0 || opt.ducks || opt.dynamics != Dynamics() {
@@ -485,10 +483,9 @@ final class MatrixEngine {
               }) else { topologyErrors += 1; return }
         pitch.configure(settings.voiceSemitones ?? 0)
         for i in 0..<4 { memset(scratch.advanced(by:i*16384),0,frames*8) }
-        // Keep the digital sends untouched. Apply only the XLR difference at the headphone output.
-        let monitorDelta = scratch.advanced(by:3*16384)
+        // Remove the software mic copy only when the hardware supplies direct monitoring.
+        let directXLR = scratch.advanced(by:3*16384)
         let listen = settings.monitorBus.rawValue
-        let trim:Float = directMic ? 0 : monitorTrim
         let send = monitoring && monitorOutputAllowed ? settings.pc2OutputSource : nil
         let destination = sendIndex.flatMap { outs[$0].mData?.assumingMemoryBound(to:Float.self) }
         for writer in stems.values { memset(writer.samples,0,frames*8) }
@@ -568,11 +565,9 @@ final class MatrixEngine {
                         destination[f*2] += pair.0 * gain
                         destination[f*2+1] += pair.1 * gain
                     }
-                    if isMic && monitoring && bi == listen {
-                        // Do not inherit a long-held send peak when listening to quiet speech.
-                        let localGain = min(gains[si][bi]*trim,0.98/max(magnitude,0.000001))
-                        monitorDelta[2*f] = pair.0 * localGain - pair.0 * gain
-                        monitorDelta[2*f+1] = pair.1 * localGain - pair.1 * gain
+                    if directMic && isMic && monitoring && bi == listen {
+                        directXLR[2*f] = pair.0 * gain
+                        directXLR[2*f+1] = pair.1 * gain
                     }
                     scratch[bi * 16384 + f * 2] += pair.0 * gain
                     scratch[bi * 16384 + f * 2 + 1] += pair.1 * gain
@@ -665,7 +660,7 @@ final class MatrixEngine {
             guard let p = outs[index].mData?.assumingMemoryBound(to: Float.self) else { continue }
             let actualBus = monitoring && index == 0 ? settings.monitorBus : bus
             for n in 0..<(frames * 2) {
-                let x = scratch[actualBus.rawValue * 16384 + n] + (monitoring && index == 0 ? monitorDelta[n] : 0)
+                let x = scratch[actualBus.rawValue * 16384 + n] - (directMic && monitoring && index == 0 ? directXLR[n] : 0)
                 p[n] = x.isFinite ? max(-1, min(1, x)) : 0
             }
         }

@@ -106,7 +106,7 @@ import AVFoundation
         check(out[0], 0); check(out[1], 0.2); check(out[2], 0.1)
         s.monitorBus = .chat
         out = engine.testProcess([mic, pc2], names: ["mic", "pc2"], value: s, monitor: true, allowed: true)
-        check(out[0], 0.1 * powf(10,3/20)); check(out[1], 0.2); check(out[2], 0.1)
+        check(out[0], 0.1); check(out[1], 0.2); check(out[2], 0.1)
         do {
             var v = s
             v.monitorBus = .stream
@@ -115,18 +115,30 @@ import AVFoundation
             let e = MatrixEngine()
             func play() -> [[Float]] { e.testProcess([mic,pc2],names:["mic","pc2"],value:v,monitor:true,allowed:true) }
             let normal = play()
-            check(normal[0],0.2+0.1*powf(10,3/20))
+            check(normal[0],0.3)
             check(normal[1],0.3); check(normal[2],0.1); check(normal[3],0.1)
             e.directMonitoring(true)
             let direct = play()
             check(direct[0],0.2); check(direct[1],0.3); check(direct[2],0.1); check(direct[3],0.1)
             e.directMonitoring(false)
-            v.monitorTrimDB = 0
-            check(play()[0],0.3)
-            v.monitorTrimDB = 12
+            v.setSourceGainDB("mic",12)
+            let boosted = Float(0.1)*powf(10,12/20)
+            let mixed = play()
+            check(mixed[0],0.2+boosted); check(mixed[1],0.2+boosted)
+            check(mixed[2],boosted); check(mixed[3],boosted)
+            e.directMonitoring(true)
+            let hardware = play()
+            check(hardware[0],0.2)
+            for i in 1...3 { precondition(hardware[i] == mixed[i]) }
+            e.directMonitoring(false)
             v.editRoute("mic",.stream) { $0.muted = true }
             check(play()[0],0.2)
-            print("PASS XLR local trim, direct monitor exclusion, mute, stream/chat/PC-2 isolation")
+            for bus in MixBus.allCases { v.set("mic",bus,MatrixRoute(level:1)) }
+            v.setSourceGainDB("mic",12)
+            v.monitorBus = .headphone
+            let equal = e.testProcess([mic],names:["mic"],value:v,monitor:true,allowed:true)
+            for i in 0...2 { check(equal[i],boosted) }
+            print("PASS shared XLR +12 dB, direct monitor exclusion, mute, stream/chat/PC-2 isolation")
         }
         s.monitorBus = .headphone
         s.set("pc2", .stream, MatrixRoute(level: 0.25))

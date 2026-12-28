@@ -2211,11 +2211,6 @@ struct ArenaView: View {
                     }
                 }.disabled(!model.hostActive || model.busy || model.updatingControl)
                 Text(model.controlMessage.isEmpty ? g3Text("При включённом Monitor голос идёт в наушники напрямую. Стрим и чат продолжают получать обработанный XLR.","Direct Monitor replaces software mic monitoring. Stream and Chat keep processed XLR.") : model.controlMessage).font(.caption).foregroundStyle(.secondary)
-                HStack {
-                    Text(g3Text("XLR в наушниках","XLR monitor trim"))
-                    Slider(value:Binding(get:{Double(model.settings.monitorTrimDB ?? 3)},set:{ model.settings.monitorTrimDB = Int($0); model.commit() }),in:-12...12,step:1)
-                    Text(String(format:"%+d dB",model.settings.monitorTrimDB ?? 3)).monospacedDigit()
-                }.disabled(model.hardwareMonitor == true)
             }
             HStack {
                 Toggle(g3Text("Срез ниже 80 Гц","Low cut at 80 Hz"), isOn: $model.settings.highPass)

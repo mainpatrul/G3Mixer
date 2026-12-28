@@ -126,6 +126,13 @@ final class ArenaController: ObservableObject {
     @Published var busy = false
     private let queue = DispatchQueue(label: "g3.matrix.control", qos: .userInitiated)
     private let engine = MatrixEngine()
+    private let channelsSession = VirtualChannelSession()
+    private func enableChannels() {
+        queue.async {
+            do { try self.channelsSession.activate() }
+            catch { DispatchQueue.main.async { self.displayWarning = String(describing:error) } }
+        }
+    }
     private let hid = G3HID()
     private var positionTimer: Timer?
     private var saveTimer: Timer?
@@ -380,7 +387,12 @@ final class ArenaController: ObservableObject {
     @Published var physical = [Int?](repeating:nil,count:4)
     @Published var firmware = ""
     @Published var deviceLights = [UInt16:Int]()
-    @Published var hardwareMonitor: Bool?
+    @Published var hardwareMonitor: Bool? {
+        didSet {
+            let on = hardwareMonitor == true
+            queue.async { self.engine.directMonitoring(on) }
+        }
+    }
     @Published var hardwareNoise: Int?
     @Published var updatingControl = false
     @Published var controlMessage = ""
@@ -474,21 +486,33 @@ final class ArenaController: ObservableObject {
     private func suspendMixer() {
         recoveryID += 1
         readHardware()
-        guard wantsMixer else { return }
+        guard wantsMixer else {
+            queue.async { self.channelsSession.end() }
+            return
+        }
         awaitingDevice = true
         running = false
         busy = true
         queue.async {
             let warning = self.stopConfigured()
+            self.channelsSession.end()
             DispatchQueue.main.async {
                 self.running = false; self.busy = false; self.hostActive = false
                 self.status = warning ?? g3Text("Ожидаю подключения G3…","Waiting for G3…")
             }
         }
     }
+    private func readyForAudio(_ names:Set<String>) -> Bool {
+        guard settings.canResume(connected:hid.isConnected,devices:names) else { return false }
+        let installed = VirtualChannels.installed()
+        return ["G3 Chat","G3 Stream"].allSatisfy {
+            !installed.contains($0.replacingOccurrences(of:" ",with:"")+"_UID") || names.contains($0)
+        }
+    }
     private func wakeNow() {
         guard !asleep else { return }
         readHardware()
+        if connected { enableChannels() }
         guard wantsMixer, awaitingDevice else { return }
         recoveryID += 1
         let cycle = recoveryID
@@ -497,7 +521,7 @@ final class ArenaController: ObservableObject {
             guard self.recoveryID == cycle, !self.asleep, self.wantsMixer, !self.running else { return }
             self.retries += 1
             let names = Set(matrixDevices().compactMap(g3deviceName))
-            if self.awaitingDevice && !self.busy && self.settings.canResume(connected:self.hid.isConnected,devices:names) {
+            if self.awaitingDevice && !self.busy && self.readyForAudio(names) {
                 self.start(recovering:true)
             }
             if self.retries < 30 {
@@ -661,6 +685,10 @@ final class ArenaController: ObservableObject {
         hid.onConnect = { [weak self] in self?.wakeNow() }
         hid.onDisconnect = { [weak self] in self?.suspendMixer() }
         hid.start()
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.5) { [weak self] in
+            guard let self, !self.hid.isConnected else { return }
+            self.queue.async { self.channelsSession.end() }
+        }
         let poll = Timer(timeInterval:0.04, repeats:true) { [weak self] _ in
             guard let self, !self.asleep, self.connected else { return }
             self.hid.pollPosition()
@@ -746,8 +774,12 @@ final class ArenaController: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.refresh()
+            if self.connected && !self.busy && !self.asleep && !self.readyForAudio(self.deviceNames) &&
+               self.deviceNames.contains("G3") && self.deviceNames.contains("G3 PC-2") {
+                self.enableChannels()
+            }
             if self.awaitingDevice && self.retries >= 30 && !self.busy && !self.asleep &&
-                self.settings.canResume(connected:self.hid.isConnected, devices:Set(matrixDevices().compactMap(g3deviceName))) {
+                self.readyForAudio(Set(matrixDevices().compactMap(g3deviceName))) {
                 if self.wantsMixer && ProcessInfo.processInfo.systemUptime-self.lastRecovery >= 30 {
                     self.lastRecovery = ProcessInfo.processInfo.systemUptime
                     self.start(recovering:true)
@@ -830,8 +862,10 @@ final class ArenaController: ObservableObject {
         }
         if warnings != issues { warnings = issues }
         if Set(names) != deviceNames { deviceNames = Set(names) }
-        if routerInstalled != names.contains("G3 Router") { routerInstalled = names.contains("G3 Router") }
-        let endpoints = ["G3 Stream", "G3 Chat"].map { "\($0): \(names.contains($0) ? g3Text("есть","ready") : g3Text("не установлен","missing"))" }.joined(separator: " · ")
+        let installed = VirtualChannels.installed()
+        let hasRouter = installed.contains(VirtualChannels.router)
+        if routerInstalled != hasRouter { routerInstalled = hasRouter }
+        let endpoints = ["G3 Stream", "G3 Chat"].map { "\($0): \(names.contains($0) ? g3Text("есть","ready") : installed.contains($0.replacingOccurrences(of:" ",with:"")+"_UID") ? g3Text("ожидание","standby") : g3Text("не установлен","missing"))" }.joined(separator: " · ")
         if self.endpoints != endpoints { self.endpoints = endpoints }
         let now = ProcessInfo.processInfo.systemUptime
         if now-lastAppScan < 2 && !available.isEmpty { return }
@@ -859,12 +893,12 @@ final class ArenaController: ObservableObject {
         guard !running, !busy, !asleep else { return }
         dismissConnection()
         if !recovering { recoveryID += 1; awaitingDevice = false; wantsMixer = true }
-        if settings.useRouter == true && !routerInstalled && !recovering {
+        if settings.useRouter == true && !VirtualChannels.installed().contains(VirtualChannels.router) && !recovering {
             cancelRecovery()
             status = g3Text("Установи G3 Router или отключи его в «Приложениях»","Install G3 Router or turn it off in Apps")
             return
         }
-        if !recovering && !settings.canResume(connected:hid.isConnected,devices:Set(matrixDevices().compactMap(g3deviceName))) {
+        if !recovering && !readyForAudio(Set(matrixDevices().compactMap(g3deviceName))) {
             wantsMixer = true
             awaitingDevice = true
             status = g3Text("Ожидаю подключения G3 и аудиоустройств…","Waiting for G3 and audio devices…")
@@ -946,7 +980,7 @@ final class ArenaController: ObservableObject {
         meters?.invalidate()
         hotkeys.forEach { UnregisterEventHotKey($0) }
         if let eventHandler { RemoveEventHandler(eventHandler) }
-        timer?.invalidate(); displayTimer?.cancel(); heartbeatTimer?.cancel(); queue.sync { _ = stopConfigured() } }
+        timer?.invalidate(); displayTimer?.cancel(); heartbeatTimer?.cancel(); queue.sync { _ = stopConfigured(); channelsSession.end() } }
     func select(_ b: MixBus) {
         settings.monitorBus = b
         commit()
@@ -2147,7 +2181,12 @@ struct ArenaView: View {
                         Text("AI").tag(3).disabled(true)
                     }
                 }.disabled(!model.hostActive || model.busy || model.updatingControl)
-                Text(model.controlMessage.isEmpty ? g3Text("Аппаратный Monitor идёт напрямую в наушники. При одновременном прослушивании XLR через микшер голос может дублироваться.","Hardware monitoring feeds headphones directly. Monitoring XLR through the mixer at the same time may double your voice.") : model.controlMessage).font(.caption).foregroundStyle(.secondary)
+                Text(model.controlMessage.isEmpty ? g3Text("При включённом Monitor голос идёт в наушники напрямую. Стрим и чат продолжают получать обработанный XLR.","Direct Monitor replaces software mic monitoring. Stream and Chat keep processed XLR.") : model.controlMessage).font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Text(g3Text("XLR в наушниках","XLR monitor trim"))
+                    Slider(value:Binding(get:{Double(model.settings.monitorTrimDB ?? 3)},set:{ model.settings.monitorTrimDB = Int($0); model.commit() }),in:-12...12,step:1)
+                    Text(String(format:"%+d dB",model.settings.monitorTrimDB ?? 3)).monospacedDigit()
+                }.disabled(model.hardwareMonitor == true)
             }
             HStack {
                 Toggle(g3Text("Срез ниже 80 Гц","Low cut at 80 Hz"), isOn: $model.settings.highPass)

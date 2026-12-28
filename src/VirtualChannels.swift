@@ -1,0 +1,68 @@
+import Foundation
+import CoreAudio
+
+// The installed HAL plug-ins publish an AudioBox even when its devices are absent.
+enum VirtualChannels {
+    static let router = "G3Router_UID"
+    static let uids:Set<String> = [router,"G3Stream_UID","G3Chat_UID"]
+    private static func address(_ selector:UInt32) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector:selector,mScope:kAudioObjectPropertyScopeGlobal,mElement:0)
+    }
+    private static func ids(_ selector:UInt32) -> [UInt32] {
+        var a = address(selector), n:UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(1,&a,0,nil,&n) == noErr, n > 0 else { return [] }
+        var values = [UInt32](repeating:0,count:Int(n/4))
+        guard AudioObjectGetPropertyData(1,&a,0,nil,&n,&values) == noErr else { return [] }
+        return Array(values.prefix(Int(n/4)))
+    }
+    private static func uid(_ id:UInt32,_ selector:UInt32) -> String? {
+        var a = address(selector), n = UInt32(MemoryLayout<CFString?>.size)
+        var ref:Unmanaged<CFString>?
+        guard AudioObjectGetPropertyData(id,&a,0,nil,&n,&ref) == noErr else { return nil }
+        return ref?.takeRetainedValue() as String?
+    }
+    private static func number(_ id:UInt32,_ selector:UInt32) -> UInt32? {
+        var a = address(selector), n:UInt32 = 4, v:UInt32 = 0
+        return AudioObjectGetPropertyData(id,&a,0,nil,&n,&v) == noErr ? v : nil
+    }
+    static func installed() -> Set<String> {
+        Set(ids(kAudioHardwarePropertyBoxList).compactMap { uid($0,kAudioBoxPropertyBoxUID) }).intersection(uids)
+    }
+    static func output() -> String? {
+        guard let id = number(1,kAudioHardwarePropertyDefaultOutputDevice), id != 0 else { return nil }
+        return uid(id,kAudioDevicePropertyDeviceUID)
+    }
+    static func fallback() -> Bool {
+        guard let current = output(), uids.contains(current) else { return true }
+        let devices = ids(kAudioHardwarePropertyDevices)
+        let speakers = devices.first { id in
+            guard number(id,kAudioDevicePropertyTransportType) == kAudioDeviceTransportTypeBuiltIn,
+                  number(id,kAudioDevicePropertyDeviceIsAlive) == 1 else { return false }
+            var a = address(kAudioDevicePropertyStreams), n:UInt32 = 0
+            a.mScope = kAudioDevicePropertyScopeOutput
+            return AudioObjectGetPropertyDataSize(id,&a,0,nil,&n) == noErr && n > 0
+        }
+        guard var id = speakers, output() == current else { return output() != current }
+        var a = address(kAudioHardwarePropertyDefaultOutputDevice)
+        return AudioObjectSetPropertyData(1,&a,0,nil,4,&id) == noErr
+    }
+    @discardableResult static func publish(_ enabled:Bool) -> Bool {
+        if !enabled { _ = fallback() }
+        var requested:UInt32 = enabled ? 1 : 0
+        for _ in 0..<20 {
+            var ready = true
+            for box in ids(kAudioHardwarePropertyBoxList) {
+                guard let name = uid(box,kAudioBoxPropertyBoxUID), uids.contains(name) else { continue }
+                if number(box,kAudioBoxPropertyAcquired) != requested {
+                    var a = address(kAudioBoxPropertyAcquired)
+                    _ = AudioObjectSetPropertyData(box,&a,0,nil,4,&requested)
+                    ready = false
+                }
+            }
+            let visible = Set(ids(kAudioHardwarePropertyDevices).compactMap { uid($0,kAudioDevicePropertyDeviceUID) }).intersection(uids)
+            if ready && visible == (enabled ? installed() : []) { return true }
+            Thread.sleep(forTimeInterval:0.05)
+        }
+        return false
+    }
+}

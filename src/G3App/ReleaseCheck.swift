@@ -5,7 +5,7 @@ import Sparkle
 #endif
 
 final class ReleaseCheck: ObservableObject {
-    static let current = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "0.3.0"
+    static let current = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "0.3.1"
     static func parts(_ value:String) -> [Int]? {
         let fields = value.split(separator:".",omittingEmptySubsequences:false)
         let numbers = fields.compactMap { Int($0) }

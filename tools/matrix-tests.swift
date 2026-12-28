@@ -106,7 +106,28 @@ import AVFoundation
         check(out[0], 0); check(out[1], 0.2); check(out[2], 0.1)
         s.monitorBus = .chat
         out = engine.testProcess([mic, pc2], names: ["mic", "pc2"], value: s, monitor: true, allowed: true)
-        check(out[0], 0.1); check(out[1], 0.2); check(out[2], 0.1)
+        check(out[0], 0.1 * powf(10,3/20)); check(out[1], 0.2); check(out[2], 0.1)
+        do {
+            var v = s
+            v.monitorBus = .stream
+            v.pc2OutputSource = 1
+            v.set("mic",.stream,MatrixRoute(level:1))
+            let e = MatrixEngine()
+            func play() -> [[Float]] { e.testProcess([mic,pc2],names:["mic","pc2"],value:v,monitor:true,allowed:true) }
+            let normal = play()
+            check(normal[0],0.2+0.1*powf(10,3/20))
+            check(normal[1],0.3); check(normal[2],0.1); check(normal[3],0.1)
+            e.directMonitoring(true)
+            let direct = play()
+            check(direct[0],0.2); check(direct[1],0.3); check(direct[2],0.1); check(direct[3],0.1)
+            e.directMonitoring(false)
+            v.monitorTrimDB = 0
+            check(play()[0],0.3)
+            v.monitorTrimDB = 12
+            v.editRoute("mic",.stream) { $0.muted = true }
+            check(play()[0],0.2)
+            print("PASS XLR local trim, direct monitor exclusion, mute, stream/chat/PC-2 isolation")
+        }
         s.monitorBus = .headphone
         s.set("pc2", .stream, MatrixRoute(level: 0.25))
         out = engine.testProcess([mic, pc2], names: ["mic", "pc2"], value: s)

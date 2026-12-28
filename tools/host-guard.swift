@@ -40,14 +40,15 @@ private struct OutputLease {
         guard previous == nil else { return false }
         if dry { previous = "test"; return true }
         guard let old = current() else { return false }
-        if old == "G3Router_UID" { return true }
+        if old == "G3Router_UID" { previous = old; return true }
         previous = old
         return select("G3Router_UID")
     }
     func restore() -> Bool {
         guard let previous, !dry else { return true }
         guard current() == "G3Router_UID" else { return true }
-        return select(previous)
+        if !VirtualChannels.uids.contains(previous), select(previous) { return true }
+        return VirtualChannels.fallback()
     }
 }
 
@@ -98,6 +99,12 @@ final class GuardTransport {
 @main struct HostGuard {
     static func main() {
         signal(SIGPIPE, SIG_IGN)
+        if CommandLine.arguments.contains("--channels") {
+            guard VirtualChannels.publish(true) else { VirtualChannels.publish(false); exit(1) }
+            while readLine() != nil {}
+            VirtualChannels.publish(false)
+            return
+        }
         let dry = CommandLine.arguments.contains("--dry-run")
         guard dry || CommandLine.arguments.contains("--watchdog") else { fputs("Use --watchdog or --dry-run\n", stderr); exit(1) }
         let transport: GuardTransport?

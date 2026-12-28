@@ -183,6 +183,7 @@ struct MatrixSettings: Codable {
     var allSlots: [String] { MixBus.allCases.flatMap { channels(on:$0) } }
     var pads: [String] = ["", "", "", ""]
     var monitorBus: MixBus = .headphone
+    var monitorTrimDB:Int?
     var highPass = false
     var gate = false
     var masters: [Int:MatrixRoute]?

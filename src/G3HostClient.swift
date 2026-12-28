@@ -72,3 +72,34 @@ final class G3HostClient {
     }
     deinit { try? input.fileHandleForWriting.close(); try? output.fileHandleForReading.close() }
 }
+
+// Separate from the HID watchdog: the audio endpoints must exist before engine.start.
+// Closing the pipe also releases the devices if the UI crashes.
+final class VirtualChannelSession {
+    private var child: Process?
+    private var writer: FileHandle?
+    func activate() throws {
+        if child?.isRunning == true {
+            guard VirtualChannels.publish(true) else { throw MatrixError.message("G3 · Core Audio unavailable") }
+            return
+        }
+        let process = Process(), pipe = Pipe()
+        process.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/g3-host-guard")
+        process.arguments = ["--channels"]
+        process.standardInput = pipe
+        try process.run()
+        child = process
+        writer = pipe.fileHandleForWriting
+        try? pipe.fileHandleForReading.close()
+        guard process.isRunning else { throw MatrixError.message("G3 · Audio helper unavailable") }
+    }
+    func end() {
+        if let child, child.isRunning {
+            try? writer?.close()
+            child.waitUntilExit()
+        }
+        writer = nil
+        child = nil
+        VirtualChannels.publish(false)
+    }
+}

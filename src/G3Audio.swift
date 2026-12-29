@@ -347,3 +347,37 @@ func g3isSystemMuted() -> Bool {
        AudioObjectGetPropertyData(dev, &main, 0, nil, &size, &val) == noErr { return val != 0 }
     return false
 }
+
+// Match the physical endpoints in the Windows G3 captures. Never use the
+// default device here: it may be the Router, speakers or another interface.
+enum G3ConnectionLevels {
+    static func isMain(_ uid: String) -> Bool {
+        uid.hasPrefix("AppleUSBAudioEngine:Maono:G3:") && uid.hasSuffix(":1,2")
+    }
+    static func apply() -> Bool {
+        let matches = matrixDevices().filter { id in
+            guard let uid = g3deviceUID(id), isMain(uid) else { return false }
+            return g3getU32(id,kAudioDevicePropertyDeviceIsAlive) == 1
+        }
+        guard matches.count == 1, let id = matches.first else { return false }
+        let scopes = [kAudioObjectPropertyScopeInput,kAudioObjectPropertyScopeOutput]
+        func read(_ scope: UInt32) -> Float? {
+            var a = g3addr(kAudioDevicePropertyVolumeDecibels,scope)
+            var v:Float = 0, size:UInt32 = 4
+            guard AudioObjectGetPropertyData(id,&a,0,nil,&size,&v) == noErr, v.isFinite else { return nil }
+            return v
+        }
+        for scope in scopes {
+            guard let before = read(scope) else { return false }
+            if before == 0 { continue }
+            var a = g3addr(kAudioDevicePropertyVolumeDecibels,scope)
+            var zero:Float = 0
+            guard AudioObjectSetPropertyData(id,&a,0,nil,4,&zero) == noErr else { return false }
+        }
+        for _ in 0..<10 {
+            if scopes.allSatisfy({ read($0) == 0 }) { return true }
+            Thread.sleep(forTimeInterval:0.02)
+        }
+        return false
+    }
+}

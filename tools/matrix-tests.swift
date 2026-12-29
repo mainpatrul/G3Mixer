@@ -5,6 +5,31 @@ import CoreAudio
 @main struct MatrixTests {
     static func main() throws {
         do {
+            precondition(G3ConnectionLevels.isMain("AppleUSBAudioEngine:Maono:G3:unit:1,2"))
+            precondition(!G3ConnectionLevels.isMain("AppleUSBAudioEngine:Maono:G3:unit:4,5"))
+            precondition(!G3ConnectionLevels.isMain("G3Router_UID"))
+            let hid = G3HID()
+            var button = G3NoiseButton()
+            var modes = [0]
+            hid.onEvent = { event in
+                guard case .button(.noise, let down) = event else { return }
+                button.receive(down)
+                if let next = button.next(from:modes.last) { modes.append(next) }
+            }
+            // g3-full (2).pcapng, frames 44930 and 45036.
+            let press:[UInt8] = [0xc4,11,0,0,3,0x5f,0x20,2,0,0xad,0xfe]
+            let release:[UInt8] = [0xc4,11,0,0,3,0x5f,0x20,1,0,0xae,0xfe]
+            for _ in 0..<3 {
+                for packet in [press,press,release] { hid.handle(packet,packet.count) }
+            }
+            precondition(modes == [0,1,2,0])
+            button.receive(true)
+            precondition(button.next(from:nil) == nil)
+            button.receive(false); button.receive(true)
+            precondition(button.next(from:0) == 2)
+            print("PASS main USB endpoint selection and Windows NR press/release cycle")
+        }
+        do {
             typealias Device = VirtualChannels.OutputCandidate
             let speakers = Device(id:1,uid:"mac",name:"Speakers",transport:kAudioDeviceTransportTypeBuiltIn)
             let pc2 = Device(id:2,uid:"pc2",name:"G3 PC-2",transport:kAudioDeviceTransportTypeUSB)

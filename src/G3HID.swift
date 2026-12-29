@@ -306,3 +306,18 @@ struct EncoderLearner {
         return prior == address
     }
 }
+
+// Arena 3.3.2 at 0x140138803: only a press advances the standard DSP cycle.
+struct G3NoiseButton {
+    private var held = false
+    private var waiting = 0
+    mutating func receive(_ pressed: Bool) {
+        if pressed && !held { waiting = (waiting + 1) % 3 }
+        held = pressed
+    }
+    mutating func next(from value: Int?) -> Int? {
+        guard waiting > 0, let value else { return nil }
+        defer { waiting = 0 }
+        return ((value == 3 ? 2 : value) + waiting) % 3
+    }
+}

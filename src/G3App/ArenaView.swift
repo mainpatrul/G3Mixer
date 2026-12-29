@@ -393,6 +393,12 @@ final class ArenaController: ObservableObject {
             queue.async { self.engine.directMonitoring(on) }
         }
     }
+    private var noiseButton = G3NoiseButton()
+    private func advanceNoise() {
+        guard hostActive, running, !busy, !updatingControl,
+              let next = noiseButton.next(from:hardwareNoise) else { return }
+        setControl(0x205e,next)
+    }
     @Published var hardwareNoise: Int?
     @Published var updatingControl = false
     @Published var controlMessage = ""
@@ -451,6 +457,18 @@ final class ArenaController: ObservableObject {
     @Published private(set) var exchangingProfile = false
     private var lastAppScan = -10.0
     private var lastRecovery = -100.0
+    private var levelSession = 0
+    private func prepareLevels(attempt:Int = 0) {
+        let token = levelSession
+        queue.async {
+            guard !G3ConnectionLevels.apply() else { return }
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.4) {
+                guard self.levelSession == token, self.connected, !self.asleep else { return }
+                if attempt < 9 { self.prepareLevels(attempt:attempt+1) }
+                else { self.displayWarning = g3Text("Не удалось выставить 0 дБ на входе и выходе G3","Could not set G3 input and output to 0 dB") }
+            }
+        }
+    }
     private func readHardware() {
         physical = Array(repeating:nil,count:4)
         encoderValue = nil
@@ -458,6 +476,7 @@ final class ArenaController: ObservableObject {
         deviceLights.removeAll()
         hardwareMonitor = nil
         hardwareNoise = nil
+        noiseButton = G3NoiseButton()
         controlCycle += 1; pendingControl = nil; updatingControl = false; controlMessage = ""
         let detected = !connected && hid.isConnected
         if connected != hid.isConnected {
@@ -465,6 +484,8 @@ final class ArenaController: ObservableObject {
             notify(hid.isConnected ? g3Text("G3 обнаружена","G3 detected") : g3Text("G3 отключена","G3 disconnected"))
         }
         connected = hid.isConnected
+        if !connected { levelSession += 1 }
+        if detected && !asleep { prepareLevels() }
         if !connected {
             offerConnection = false
         } else if detected && !asleep && !running && !wantsMixer && !awaitingDevice {
@@ -680,6 +701,7 @@ final class ArenaController: ObservableObject {
                     self.pendingControl = nil
                     self.controlMessage = value == wanted ? "" : g3Text("G3 вернула другое значение. Показано состояние устройства.","G3 reported a different value. Showing device state.")
                 }
+                if address == 0x205e || address == 0x2058 { self.advanceNoise() }
             }
         }
         hid.onConnect = { [weak self] in self?.wakeNow() }
@@ -963,6 +985,7 @@ final class ArenaController: ObservableObject {
     }
     func stop() {
         guard !busy else { return }
+        noiseButton = G3NoiseButton()
         UserDefaults.standard.removeObject(forKey:"g3.wasActive")
         cancelRecovery()
         running = false; busy = true
@@ -972,6 +995,7 @@ final class ArenaController: ObservableObject {
         }
     }
     func shutdown() {
+        levelSession += 1
         UserDefaults.standard.removeObject(forKey:"g3.wasActive")
         observers.forEach { NotificationCenter.default.removeObserver($0); NSWorkspace.shared.notificationCenter.removeObserver($0) }
         for monitor in [keyMonitor,wheelMonitor,outsideWheel].compactMap({$0}) { NSEvent.removeMonitor(monitor) }
@@ -1165,6 +1189,13 @@ final class ArenaController: ObservableObject {
             settings.editRoute(source,bus) { $0.level = level }
             commit(deferSave:true)
         case .button(let b, let pressed):
+            if b == .noise {
+                guard hostActive, running else { return }
+                noiseButton.receive(pressed)
+                if pressed && hardwareNoise == nil { hid.refreshControl(0x205e) }
+                advanceNoise()
+                return
+            }
             // DeviceFaderSync dispatches Mode and Mute on value 1 (release).
             if b.rawValue.hasPrefix("mute") || b == .mode {
                 guard !pressed else { return }
@@ -1176,7 +1207,7 @@ final class ArenaController: ObservableObject {
             }
             switch b {
             case .monitor: hid.refreshControl(0x2058)
-            case .noise: hid.refreshControl(0x205e)
+            case .noise: break
             case .mode: select(MixBus(rawValue: (bus.rawValue + 1) % 3)!)
             case .mute1, .mute2, .mute3, .mute4:
                 if let n = Int(b.rawValue.suffix(1)) { change(settings.source(for: slots[n - 1])) { $0.muted.toggle() } }

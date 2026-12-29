@@ -43,7 +43,7 @@ codesign --force --sign - "$APP/Contents/MacOS/g3-host-guard"
 swiftc "${FLAGS[@]}" -parse-as-library \
   -o "$APP/Contents/MacOS/G3Mixer" \
   "${CORE[@]}" \
-  src/G3App/MixerController.swift src/G3App/ContentView.swift src/G3App/ArenaView.swift src/G3App/main.swift \
+  src/G3App/MixerController.swift src/G3App/ContentView.swift src/G3App/StudioPanels.swift src/G3App/ArenaView.swift src/G3App/main.swift \
   -framework SwiftUI -F build/sparkle -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks "${FW[@]}"
 
 swiftc "${FLAGS[@]}" -o build/g3d \

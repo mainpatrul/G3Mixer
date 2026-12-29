@@ -112,6 +112,28 @@ import AVFoundation
         precondition((try? ProfileArchive.unpack(invalid,into:2,installed:[plugin],root:tmp)) == nil)
         precondition(ReleaseCheck.parts("0.10.0") == [0,10,0] && ReleaseCheck.parts("../3.0") == nil)
         print("PASS profile archive, embedded SoundPad, installed VST3, malformed profile and release tags")
+        do {
+            let a = Insert(path:"a",wet:0.3,bypass:true), b = Insert(path:"b"), c = Insert(path:"c")
+            let list = [a,b,c]
+            let moved = Insert.reordered(list,from:a.id,to:c.id)!
+            precondition(moved.map(\.id) == [b.id,c.id,a.id] && moved[2].wet == 0.3 && moved[2].bypass)
+            precondition(Insert.reordered(moved,from:a.id,to:b.id)?.map(\.id) == list.map(\.id))
+            precondition(Insert.reordered(list,from:UUID(),to:b.id) == nil)
+            precondition(BandGraph.level(-50) == 12 && BandGraph.level(78) == 0 && BandGraph.level(500) == -12)
+            var d = Dynamics(compressor:true,threshold:-20,ratio:2,limiter:true,ceiling:-12)
+            precondition(TransferPlot.output(-70,d,true) == -84)
+            precondition(TransferPlot.output(-10,d,true) == -15 && TransferPlot.output(0,d,true) == -12)
+            d.compressor = false
+            precondition(TransferPlot.output(-70,d,false) == -70)
+            let test = ArenaController()
+            var state = MatrixSettings()
+            state.migrateTabs()
+            for bus in MixBus.allCases { state.addChannel("music",on:bus) }
+            test.settings = state
+            test.removeChannel("music",on:.chat)
+            precondition(!test.settings.includes("music",.chat) && test.settings.includes("music",.stream) && test.settings.includes("music",.headphone))
+            print("PASS panel EQ limits, dynamics, VST reordering and per-bus removal")
+        }
         let model = ArenaController()
         model.settings = MatrixSettings()
         model.settings.globalKeys = false

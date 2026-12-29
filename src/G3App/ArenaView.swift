@@ -21,14 +21,164 @@ extension MixerShortcut {
     }
 }
 
-// Audio meters tick independently so a peak never rebuilds the mixer controls.
-private final class PeakLevels: ObservableObject {
-    @Published var values: [String:Float] = [:]
+// Main-thread snapshots. The engine never touches views or layers.
+private final class PeakLevels {
+    let views = NSHashTable<MeterSurface>.weakObjects()
+    private(set) var values = [String:Float]()
+    private(set) var spectrum = [Float]()
+
+    func update(_ next:[String:Float], spectrum bins:[Float]) {
+        guard values != next || spectrum != bins else { return }
+        values = next
+        spectrum = bins
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for view in views.allObjects { view.paint() }
+        CATransaction.commit()
+    }
 }
-private struct LiveMeter<Content: View>: View {
-    @ObservedObject var levels: PeakLevels
-    @ViewBuilder let content: ([String:Float]) -> Content
-    var body: some View { content(levels.values) }
+
+private struct LevelMeter: NSViewRepresentable {
+    enum Kind { case strip, bus, input, router, spectrum }
+    let levels: PeakLevels
+    let kind: Kind
+    let key: String
+    var scale: Float = 1
+    var color: Color = .green
+
+    func makeNSView(context: Context) -> MeterSurface { MeterSurface(frame:.zero) }
+    func updateNSView(_ view:MeterSurface,context:Context) { view.configure(self) }
+    static func dismantleNSView(_ view:MeterSurface,coordinator:()) { view.detach() }
+}
+
+private final class MeterSurface: NSView {
+    private var config: LevelMeter?
+    private var bars = [CALayer]()
+    private let number = CATextLayer()
+    private let curve = CAShapeLayer()
+    private var tint = NSColor.systemGreen.cgColor
+    private var last = [Float]()
+    private var label = ""
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point:NSPoint) -> NSView? { nil }
+
+    func detach() {
+        config?.levels.views.remove(self)
+        config = nil
+    }
+    func configure(_ next:LevelMeter) {
+        if config?.levels !== next.levels {
+            detach()
+            next.levels.views.add(self)
+        }
+        let rebuild = config?.kind != next.kind
+        config = next
+        tint = NSColor(next.color).cgColor
+        if rebuild {
+            wantsLayer = true
+            bars.forEach { $0.removeFromSuperlayer() }
+            number.removeFromSuperlayer()
+            curve.removeFromSuperlayer()
+            let count = next.kind == .spectrum ? 10 : next.kind == .strip || next.kind == .bus ? 2 : 1
+            bars = (0..<count).map { _ in
+                let bar = CALayer()
+                layer?.addSublayer(bar)
+                return bar
+            }
+            if next.kind == .strip {
+                number.font = NSFont.monospacedDigitSystemFont(ofSize:9,weight:.regular)
+                number.fontSize = 9
+                number.alignmentMode = .right
+                number.foregroundColor = NSColor.white.cgColor
+                layer?.addSublayer(number)
+            } else if next.kind == .spectrum {
+                curve.strokeColor = NSColor.systemYellow.cgColor
+                curve.fillColor = nil
+                curve.lineWidth = 1.6
+                layer?.addSublayer(curve)
+            }
+        }
+        last = []
+        needsLayout = true
+    }
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsLayout = true
+    }
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        number.contentsScale = window?.backingScaleFactor ?? 2
+        number.frame = CGRect(x:0,y:0,width:bounds.width,height:13)
+        curve.frame = bounds
+        last = []
+        paint()
+        CATransaction.commit()
+    }
+    func paint() {
+        guard let c = config, bounds.width > 0, bounds.height > 0 else { return }
+        let values = c.levels.values
+        let w = bounds.width, h = bounds.height
+        if c.kind == .spectrum {
+            let bins = c.levels.spectrum
+            let path = CGMutablePath()
+            let dx = w/10
+            for (i,bar) in bars.enumerated() {
+                let v = bins.indices.contains(i) ? bins[i] : 0
+                let height = h * CGFloat(min(1,max(0,1+log10(max(v,0.001))/3)))
+                let x = dx*(CGFloat(i)+0.5)
+                let point = CGPoint(x:x,y:h-height)
+                if i == 0 { path.move(to:point) } else { path.addLine(to:point) }
+                bar.frame = CGRect(x:x-dx*0.36,y:h-height,width:dx*0.72,height:height)
+                bar.cornerRadius = 3
+                bar.backgroundColor = NSColor.systemPurple.withAlphaComponent(0.55).cgColor
+            }
+            curve.path = path
+            return
+        }
+        let base = values[c.key] ?? 0
+        var peak:Float = 0
+        for (i,bar) in bars.enumerated() {
+            let raw:Float
+            switch c.kind {
+            case .strip: raw = (values[c.key+(i == 0 ? "·L":"·R")] ?? base)*c.scale
+            case .bus: raw = values[c.key+(i == 0 ? "L":"R")] ?? 0
+            default: raw = base
+            }
+            let v = raw.isFinite ? max(0,raw) : 0
+            peak = max(peak,v)
+            if last.indices.contains(i) {
+                if last[i] == v { continue }
+                last[i] = v
+            } else { last.append(v) }
+            let fraction:CGFloat
+            switch c.kind {
+            case .input: fraction = CGFloat(min(1,v).squareRoot())
+            case .router: fraction = CGFloat(min(1,v))
+            default: fraction = CGFloat(min(1,max(0,1+log10(max(0.001,v))/3)))
+            }
+            let clip:Bool, warn:Bool
+            switch c.kind {
+            case .strip: clip = v >= 1; warn = v > 0.7
+            case .bus: clip = v >= 1; warn = v >= 0.5011872
+            case .input: clip = v > 0.95; warn = v > 0.65
+            default: clip = false; warn = false
+            }
+            bar.backgroundColor = clip ? NSColor.systemRed.cgColor : warn ? NSColor.systemYellow.cgColor : tint
+            bar.cornerRadius = 2
+            if c.kind == .strip {
+                let height = max(0,h-13)*fraction
+                bar.frame = CGRect(x:w-10+CGFloat(i)*6,y:h-height,width:4,height:height)
+            } else {
+                bar.frame = CGRect(x:0,y:CGFloat(i)*6,width:w*fraction,height:c.kind == .bus ? 4 : h)
+            }
+        }
+        if c.kind == .strip {
+            let next = peak < 0.001 ? "−∞" : String(format:"%.0f",20*log10(peak))
+            if next != label { label = next; number.string = next }
+        }
+    }
 }
 
 // Track the mixer window itself. The menu extra may remain visible independently.
@@ -59,7 +209,6 @@ final class ArenaController: ObservableObject {
         return w.occlusionState.contains(.visible) || w.attachedSheet?.occlusionState.contains(.visible) == true
     }
     let updates = ReleaseCheck()
-    @Published var frequencies:[Float] = []
     @Published var warnings:[String] = []
     @Published var notice = ""
     private var lightingCycle = 0
@@ -144,7 +293,7 @@ final class ArenaController: ObservableObject {
     fileprivate let peakLevels = PeakLevels()
     var peaks: [String:Float] {
         get { peakLevels.values }
-        set { peakLevels.values = newValue }
+        set { peakLevels.update(newValue,spectrum:[]) }
     }
     var slots: [String] { settings.layout(bus) }
     fileprivate(set) var icons: [String:NSImage] = [:]
@@ -776,8 +925,7 @@ final class ArenaController: ObservableObject {
                         if !take.playing { self.queue.async { if !self.engine.takeStatus().playing { self.engine.endAudition() } } }
                     }
                     guard visible else { return }
-                    if self.frequencies != spectrum { self.frequencies = spectrum }
-                    if self.peaks != peaks { self.peaks = peaks }
+                    self.peakLevels.update(peaks,spectrum:spectrum)
                     if self.takeSeconds != take.seconds { self.takeSeconds = take.seconds }
                     if self.padProgress != progress { self.padProgress = progress }
                     if self.padActivity != active { self.padActivity = active }
@@ -1849,12 +1997,11 @@ struct ArenaView: View {
         }
     }
     private func meter(_ name: String, _ key: String) -> some View {
-        LiveMeter(levels:model.peakLevels) { peaks in
-            let level = max(0, min(1, peaks[key] ?? 0))
-            VStack(alignment: .leading) {
-                Text(name).font(.caption.bold())
-                ProgressView(value: Double(level.squareRoot())).tint(level > 0.95 ? .red : level > 0.65 ? .yellow : .green)
-            }
+        VStack(alignment:.leading) {
+            Text(name).font(.caption.bold())
+            LevelMeter(levels:model.peakLevels,kind:.input,key:key)
+                .frame(height:5).background(.white.opacity(0.13),in:Capsule())
+                .accessibilityLabel(name)
         }
     }
     private func title(_ bus: MixBus) -> String {
@@ -1899,19 +2046,14 @@ struct ArenaView: View {
                 }.buttonStyle(.plain).help("Mute · " + title(b))
             }
             Slider(value:Binding(get:{r.level},set:{ x in model.master(b){ $0.level=x } }),in:0...1).controlSize(.small).tint(color)
-            LiveMeter(levels:model.peakLevels) { peaks in
-                VStack(spacing:2) {
-                    ForEach(["L","R"],id:\.self) { side in
-                        let level = peaks[b.title.lowercased()+side] ?? 0
-                        let db = 20 * log10(max(0.000001,Double(level)))
-                        GeometryReader { geo in
-                            Capsule().fill(.white.opacity(0.1))
-                            Capsule().fill(db >= 0 ? Color.red : db >= -6 ? .yellow : color)
-                                .frame(width:geo.size.width*min(1,max(0,(db+60)/60)))
-                        }.frame(height:4).help(side + String(format:" %.1f dBFS",db))
+            LevelMeter(levels:model.peakLevels,kind:.bus,key:b.title.lowercased(),color:color)
+                .frame(height:10)
+                .background {
+                    VStack(spacing:2) {
+                        Capsule().fill(.white.opacity(0.1))
+                        Capsule().fill(.white.opacity(0.1))
                     }
-                }
-            }
+                }.help("L / R · dBFS")
             HStack { Text("−60"); Spacer(); Text("−40"); Spacer(); Text("−20"); Spacer(); Text("0 dB") }
                 .font(.system(size:9,design:.monospaced)).foregroundStyle(.secondary)
         }.padding(9).frame(maxWidth:.infinity)
@@ -2086,7 +2228,8 @@ struct ArenaView: View {
                                 .buttonStyle(.plain)
                                 .popover(isPresented:Binding(get:{selectedGroup == id},set:{if !$0 { selectedGroup = nil }})) { groupPanel(id) }
                         } else { sourceLabel(sourceItem(id)) }
-                        LiveMeter(levels:model.peakLevels) { peaks in ProgressView(value:Double(min(1,peaks[id] ?? 0))).tint(accent).controlSize(.mini) }
+                        LevelMeter(levels:model.peakLevels,kind:.router,key:id,color:accent)
+                            .frame(height:4).background(.white.opacity(0.13),in:Capsule())
                     }.frame(width:154,alignment:.leading)
                     ForEach(order,id: \.rawValue) { b in
                         tableCell(id,b).padding(.vertical,8).background(tint(b).opacity(model.settings.includes(id,b) ? 0.12 : 0.025),in:RoundedRectangle(cornerRadius:6))
@@ -2695,21 +2838,13 @@ extension ArenaView {
 
     private func stereoMeter(_ id:String) -> some View {
         let scale = model.settings.effective(id,model.bus)
-        return LiveMeter(levels:model.peakLevels) { peaks in
-            let pair = ["·L","·R"].map { Double((peaks[id+$0] ?? peaks[id] ?? 0)*scale) }
-            let peak = pair.max() ?? 0
-            HStack(spacing:2) {
-                ForEach(0..<2,id:\.self) { i in
-                    let height = max(0,min(1,1+log10(max(0.001,pair[i]))/3))*108
-                    Capsule().fill(.black.opacity(0.5)).frame(width:4,height:108)
-                        .overlay(alignment:.bottom) {
-                            Capsule().fill(pair[i] >= 1 ? Color.red : pair[i] > 0.7 ? .yellow : .green).frame(height:height)
-                        }
-                }
-            }.overlay(alignment:.topTrailing) {
-                Text(peak < 0.001 ? "−∞" : String(format:"%.0f",20*log10(peak))).font(.system(size:9).monospacedDigit()).fixedSize().offset(y:-13)
-            }.help("L / R · dBFS")
-        }
+        return HStack(spacing:2) {
+            Capsule().fill(.black.opacity(0.5)).frame(width:4)
+            Capsule().fill(.black.opacity(0.5)).frame(width:4)
+        }.frame(height:108).overlay(alignment:.bottomTrailing) {
+            LevelMeter(levels:model.peakLevels,kind:.strip,key:id,scale:scale)
+                .frame(width:27,height:121)
+        }.help("L / R · dBFS")
     }
 
     private func stripBinding<T>(_ id:String,_ key:WritableKeyPath<StripOptions,T>) -> Binding<T> {
@@ -2825,21 +2960,8 @@ extension ArenaView {
 
 extension ArenaView {
     private func spectrumView(_ id:String) -> some View {
-        let levels = model.frequencies
-        return Canvas { context,size in
-            let dx = size.width/10
-            var curve = Path()
-            for i in 0..<10 {
-                let v = levels.indices.contains(i) ? levels[i] : 0
-                let h = size.height*CGFloat(max(0,1+log10(max(v,0.001))/3))
-                let x = dx*(CGFloat(i)+0.5)
-                let point = CGPoint(x:x,y:size.height-h)
-                if i == 0 { curve.move(to:point) } else { curve.addLine(to:point) }
-                let rect = CGRect(x:x-dx*0.36,y:size.height-h,width:dx*0.72,height:h)
-                context.fill(Path(roundedRect:rect,cornerRadius:3),with:.color(.purple.opacity(0.55)))
-            }
-            context.stroke(curve,with:.color(.yellow),lineWidth:1.6)
-        }.frame(height:65).background(.black.opacity(0.25),in:RoundedRectangle(cornerRadius:8))
+        LevelMeter(levels:model.peakLevels,kind:.spectrum,key:id)
+            .frame(height:65).background(.black.opacity(0.25),in:RoundedRectangle(cornerRadius:8))
             .help(g3Text("Спектр после обработки · 31 Гц – 16 кГц","Post-FX spectrum · 31 Hz – 16 kHz"))
             .onAppear { model.focusSpectrum(id) }.onDisappear { model.focusSpectrum(nil) }
     }

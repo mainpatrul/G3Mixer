@@ -115,6 +115,7 @@ zsh tools/package-arena.sh
 zsh tools/test-matrix.sh
 zsh tools/test-router.sh
 zsh tools/test-controls.sh
+zsh tools/test-gestures.sh  # Открывает два тестовых окна на Mac
 python3 tools/test-host-guard.py
 python3 tools/test-vst.py
 ```

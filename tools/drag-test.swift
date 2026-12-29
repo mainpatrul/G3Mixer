@@ -4,6 +4,7 @@ import AppKit
 // Compile with STUDIO_PREVIEW. Send events only to this test's own window.
 @main struct DragTest {
     @MainActor static func main() {
+        if CommandLine.arguments.contains("--eq-test") { testEQ(); return }
         precondition(CommandLine.arguments.contains("--drag-test"))
         _ = NSApplication.shared
         let view = NSHostingView(rootView:ArenaView())
@@ -44,5 +45,47 @@ import AppKit
         drag(points[0].x,y,15)
         guard result == ["mic","pc2","soundpad","mix.Game"] else { exit(3) }
         print("PASS SwiftUI drag from fifth channel to F2 and back")
+    }
+
+    // SwiftUI gestures require a running AppKit event loop. Events stay in this process.
+    @MainActor static func testEQ() {
+        _ = NSApplication.shared
+        var bands = [Float](repeating:0,count:10)
+        let graph = BandGraph(bands:Binding(get:{bands},set:{bands=$0})).frame(width:614)
+        let view = NSHostingView(rootView:graph)
+        let window = NSWindow(contentRect:NSRect(origin:.zero,size:view.fittingSize),
+                              styleMask:[.titled],backing:.buffered,defer:false)
+        window.contentView = view
+        NSApp.setActivationPolicy(.regular)
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps:true)
+            window.center()
+            window.makeKeyAndOrderFront(nil)
+            view.layoutSubtreeIfNeeded()
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.6) {
+            guard window.isKeyWindow else { print("EQ test window inactive"); exit(2) }
+            for (step,band) in [(0,12),(4,-12),(9,6)].enumerated() {
+                let (index,db) = band
+                for n in 0...10 {
+                    let delay = Double(step)*0.5 + Double(n)*0.03
+                    DispatchQueue.main.asyncAfter(deadline:.now()+delay) {
+                        let shift = Double(db)*5*Double(min(n,9))/9
+                        let pt = CGPoint(x:37+60*Double(index),y:view.bounds.height-85+shift)
+                        let type:NSEvent.EventType = n == 0 ? .leftMouseDown : n == 10 ? .leftMouseUp : .leftMouseDragged
+                        let event = NSEvent.mouseEvent(with:type,location:pt,modifierFlags:[],
+                            timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:window.windowNumber,
+                            context:nil,eventNumber:n,clickCount:1,pressure:1)!
+                        NSApp.postEvent(event,atStart:false)
+                    }
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline:.now()+1.8) {
+                guard bands == [12,0,0,0,-12,0,0,0,0,6] else { print("Unexpected bands",bands); exit(1) }
+                print("PASS EQ gestures at 31 Hz, 500 Hz and 16 kHz")
+                exit(0)
+            }
+        }
+        NSApp.run()
     }
 }

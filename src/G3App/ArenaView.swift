@@ -31,7 +31,33 @@ private struct LiveMeter<Content: View>: View {
     var body: some View { content(levels.values) }
 }
 
+// Track the mixer window itself. The menu extra may remain visible independently.
+private struct MixerWindowProbe: NSViewRepresentable {
+    let model: ArenaController
+    final class Probe: NSView {
+        weak var model: ArenaController?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            model?.mixerWindow = window
+        }
+    }
+    func makeNSView(context: Context) -> Probe {
+        let view = Probe()
+        view.model = model
+        return view
+    }
+    func updateNSView(_ view: Probe, context: Context) {}
+}
+
 final class ArenaController: ObservableObject {
+    fileprivate weak var mixerWindow: NSWindow?
+    private var spectrumKey: String?
+    private var lastMeterVisibility = true
+    private var nextBackgroundCheck = 0.0
+    private func metersVisible() -> Bool {
+        guard let w = mixerWindow, !NSApp.isHidden, w.isVisible, !w.isMiniaturized else { return false }
+        return w.occlusionState.contains(.visible) || w.attachedSheet?.occlusionState.contains(.visible) == true
+    }
     let updates = ReleaseCheck()
     @Published var frequencies:[Float] = []
     @Published var warnings:[String] = []
@@ -46,7 +72,11 @@ final class ArenaController: ObservableObject {
             if self?.noticeToken == token { self?.notice = "" }
         }
     }
-    func focusSpectrum(_ key:String?) { queue.async { self.engine.analyze(key) } }
+    func focusSpectrum(_ key:String?) {
+        spectrumKey = key
+        let selected = lastMeterVisibility ? key : nil
+        queue.async { self.engine.analyze(selected) }
+    }
     func restoreCheckpoint() {
         guard !running, !busy, !awaitingDevice, importing.isEmpty else { return }
         let url = MatrixSettings.profileURL(settings.profile ?? 0)
@@ -710,29 +740,44 @@ final class ArenaController: ObservableObject {
         bindKeys()
         let meter = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             guard let self, self.running, !self.readingMeters else { return }
+            let visible = self.metersVisible()
+            if visible != self.lastMeterVisibility {
+                self.lastMeterVisibility = visible
+                self.focusSpectrum(self.spectrumKey)
+                self.nextBackgroundCheck = 0
+            }
+            // Keep reactive LEDs responsive. Recording and playback still need
+            // completion checks when the main window is closed.
+            let now = ProcessInfo.processInfo.systemUptime
+            if !visible && self.settings.reactive != true {
+                guard now >= self.nextBackgroundCheck else { return }
+                self.nextBackgroundCheck = now + 0.25
+            }
+            let showSpectrum = visible && self.spectrumKey != nil
             self.readingMeters = true
             self.queue.async {
                 let peaks = self.engine.stats().2
-                let spectrum = self.engine.spectrum()
+                let spectrum = showSpectrum ? self.engine.spectrum() : []
                 self.energy = max(self.energy*0.86,min(1,Double(peaks["busHeadphone"] ?? 0).squareRoot()*1.7))
                 if self.engine.stemError {
                     DispatchQueue.main.async {
                         if self.capturing { self.toggleStems(); self.displayWarning = g3Text("Ошибка записи WAV","WAV write error") }
                     }
                 }
-                let active = self.engine.playingPads()
-                let progress = self.engine.padProgress()
+                let active = visible ? self.engine.playingPads() : 0
+                let progress = visible ? self.engine.padProgress() : []
                 let take = self.engine.takeStatus()
                 DispatchQueue.main.async {
                     self.readingMeters = false
                     guard self.running else { return }
-                    if self.frequencies != spectrum { self.frequencies = spectrum }
-                    if self.peaks != peaks { self.peaks = peaks }
                     if self.recordingTake != take.recording { self.recordingTake = take.recording }
                     if self.playingTake != take.playing {
                         self.playingTake = take.playing
                         if !take.playing { self.queue.async { if !self.engine.takeStatus().playing { self.engine.endAudition() } } }
                     }
+                    guard visible else { return }
+                    if self.frequencies != spectrum { self.frequencies = spectrum }
+                    if self.peaks != peaks { self.peaks = peaks }
                     if self.takeSeconds != take.seconds { self.takeSeconds = take.seconds }
                     if self.padProgress != progress { self.padProgress = progress }
                     if self.padActivity != active { self.padActivity = active }
@@ -1711,6 +1756,7 @@ struct ArenaView: View {
                 } else { Text(g3Text("G3 · нет USB","G3 · no USB")) }
             }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
         }.padding(20).frame(width: 1000)
+            .background(MixerWindowProbe(model:model))
             .background(Color(red: 0.065, green: 0.075, blue: 0.105))
             .disabled(model.exchangingProfile || (model.offerConnection && !routing && !choosing))
             .overlay {
@@ -1777,7 +1823,7 @@ struct ArenaView: View {
             let level = max(0, min(1, peaks[key] ?? 0))
             VStack(alignment: .leading) {
                 Text(name).font(.caption.bold())
-                ProgressView(value: Double(level.squareRoot())).tint(level > 0.95 ? .red : level > 0.65 ? .yellow : .green).animation(.linear(duration:0.06),value:level)
+                ProgressView(value: Double(level.squareRoot())).tint(level > 0.95 ? .red : level > 0.65 ? .yellow : .green)
             }
         }
     }
@@ -2579,7 +2625,7 @@ extension ArenaView {
                     let height = max(0,min(1,1+log10(max(0.001,pair[i]))/3))*108
                     Capsule().fill(.black.opacity(0.5)).frame(width:4,height:108)
                         .overlay(alignment:.bottom) {
-                            Capsule().fill(pair[i] >= 1 ? Color.red : pair[i] > 0.7 ? .yellow : .green).frame(height:height).animation(reduceMotion ? nil : .linear(duration:0.065),value:height)
+                            Capsule().fill(pair[i] >= 1 ? Color.red : pair[i] > 0.7 ? .yellow : .green).frame(height:height)
                         }
                 }
             }.overlay(alignment:.topTrailing) {

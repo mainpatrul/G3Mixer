@@ -32,12 +32,13 @@ final class MatrixEngine {
     private var proc: AudioDeviceIOProcID?
     private var taps: [AppTap] = []
     private var inputs: [(String, Int, Int)] = [] // source, buffer, first channel
-    private func levels(_ value: MatrixSettings) -> [[Float]] {
+    private func levels(_ value: MatrixSettings) -> [SIMD3<Float>] {
         inputs.map { source, _, _ in
-            return MixBus.allCases.map { bus in
-                if source.hasPrefix("return:") { return Float.zero }
+            if source.hasPrefix("return:") { return .zero }
+            func level(_ bus: MixBus) -> Float {
                 return value.effective(value.source(for:source),bus) * value.inputLevel(source)
             }
+            return SIMD3(level(.headphone),level(.stream),level(.chat))
         }
     }
     private var routerIndex: Int?
@@ -68,8 +69,8 @@ final class MatrixEngine {
     // Approximate Arena's 0x1400db0b0 envelope at the processed stereo input.
     private var heldPeaks: [Float] = []
     private static let decay: Float = pow(10,-0.5/(20*48000))
-    private var gains: [[Float]] = []
-    private var targets: [[Float]] = []
+    private var gains: [SIMD3<Float>] = []
+    private var targets: [SIMD3<Float>] = []
     private var peaks: [String: Float] = [:]
     private var callbacks = 0
     private var topologyErrors = 0
@@ -528,6 +529,10 @@ final class MatrixEngine {
             let sendBus = canSend ? (send == -1 ? (isMic ? MixBus.chat.rawValue : nil) : send) : nil
             var left:Float = 0, right:Float = 0
             var peak: Float = 0
+            // Keep the three gain ramps local throughout this buffer.
+            var ramp = gains[si]
+            let target = targets[si]
+            var moving = ramp != target
             var held = heldPeaks[si]
             for f in 0..<frames {
                 var pair: (Float, Float) = (p[f * stride], p[f * stride + 1])
@@ -556,11 +561,13 @@ final class MatrixEngine {
                 peak = max(peak,magnitude)
                 if magnitude >= 0.001 { held = max(magnitude,held * Self.decay) }
                 let ceiling: Float = held >= 0.001 ? 0.7079 / held : 1
-                for bus in MixBus.allCases {
-                    let bi = bus.rawValue
-                    gains[si][bi] += (targets[si][bi] - gains[si][bi]) * 0.004
-                    if abs(targets[si][bi] - gains[si][bi]) < 0.000001 { gains[si][bi] = targets[si][bi] }
-                    let gain = gains[si][bi] > 1 ? min(gains[si][bi],ceiling) : gains[si][bi]
+                if moving {
+                    ramp += (target - ramp) * 0.004
+                    for i in 0..<3 where abs(target[i] - ramp[i]) < 0.000001 { ramp[i] = target[i] }
+                    moving = ramp != target
+                }
+                for bi in 0..<3 {
+                    let gain = ramp[bi] > 1 ? min(ramp[bi],ceiling) : ramp[bi]
                     if sendBus == bi, let destination {
                         destination[f*2] += pair.0 * gain
                         destination[f*2+1] += pair.1 * gain
@@ -576,6 +583,7 @@ final class MatrixEngine {
             let trim = settings.inputLevel(source.0)
             peaks[key+"·L"] = max(peaks[key+"·L"] ?? 0,left * trim)
             peaks[key+"·R"] = max(peaks[key+"·R"] ?? 0,right * trim)
+            gains[si] = ramp
             heldPeaks[si] = held
             peaks[source.0] = max(peaks[source.0] ?? 0, peak)
             let channel = settings.source(for:source.0)

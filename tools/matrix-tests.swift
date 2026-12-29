@@ -49,6 +49,37 @@ import CoreAudio
             precondition(actual.allSatisfy { abs($0 - expected) < 0.00001 }, "wrong mix: \(actual.prefix(4)), expected \(expected)")
         }
         do {
+            let engine = MatrixEngine()
+            var config = MatrixSettings()
+            for bus in MixBus.allCases {
+                config.addChannel("music",on:bus)
+                config.set("music",bus,MatrixRoute(level:0.5))
+            }
+            var block = 0
+            let targets: [Float] = [0, 0.5, 1]
+            var reference = [Float](repeating:0.5,count:3)
+            _ = engine.testProcess([[Float](repeating:0.1,count:256)],names:["music"],value:config,
+                                   monitor:true,allowed:true,blocks:40) { _, outputs in
+                if block == 0 {
+                    for bus in MixBus.allCases {
+                        config.set("music",bus,MatrixRoute(level:targets[bus.rawValue]))
+                    }
+                    engine.update(config)
+                } else {
+                    for i in 0..<3 {
+                        let samples = outputs[i].mData!.assumingMemoryBound(to:Float.self)
+                        for f in 0..<128 {
+                            reference[i] += (targets[i] - reference[i]) * 0.004
+                            if abs(targets[i] - reference[i]) < 0.000001 { reference[i] = targets[i] }
+                            precondition(abs(samples[2*f] - reference[i]*0.1) < 0.000001)
+                        }
+                    }
+                }
+                block += 1
+            }
+            print("PASS gain ramps match scalar reference across 40 buffers on all three buses")
+        }
+        do {
             let legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(MatrixSettings())) as! [String:Any]
             let legacyData = try JSONSerialization.data(withJSONObject:legacy.merging(["encoderBus":1]) { _,new in new })
             let decoded = try JSONDecoder().decode(MatrixSettings.self,from:legacyData)

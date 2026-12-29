@@ -74,6 +74,24 @@ enum VirtualChannels {
         }
         return false
     }
+    // Called only during startup, before the aggregate is built. HAL can publish
+    // a working 12ch stream with an unusable custom property after a rapid reattach.
+    static func recoverRouter() -> Bool {
+        guard let current = output(), !uids.contains(current),
+              let box = ids(kAudioHardwarePropertyBoxList).first(where:{ uid($0,kAudioBoxPropertyBoxUID) == router }) else { return false }
+        var a = address(kAudioBoxPropertyAcquired)
+        var off:UInt32 = 0
+        guard AudioObjectSetPropertyData(box,&a,0,nil,4,&off) == noErr else { return false }
+        Thread.sleep(forTimeInterval:0.65)
+        var on:UInt32 = 1
+        for _ in 0..<3 {
+            if AudioObjectSetPropertyData(box,&a,0,nil,4,&on) == noErr {
+                Thread.sleep(forTimeInterval:0.65)
+                if number(box,kAudioBoxPropertyAcquired) == 1 { return true }
+            }
+        }
+        return false
+    }
     @discardableResult static func publish(_ enabled:Bool) -> Bool {
         if !enabled { _ = fallback() }
         var requested:UInt32 = enabled ? 1 : 0

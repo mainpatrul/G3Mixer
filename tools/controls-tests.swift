@@ -61,6 +61,22 @@ import AVFoundation
         }
         let plugin = URL(fileURLWithPath:"build/fixture/Gain_artefacts/Release/VST3/Gain.vst3").standardizedFileURL.path
         voice.inserts = [Insert(path:plugin),Insert(path:plugin)]
+        let graph = MatrixEngine()
+        var edited = voice
+        func identities() -> [UUID:ObjectIdentifier] { graph.testHosts(edited,root:tmp,host:host) }
+        let initialHosts = identities()
+        precondition(initialHosts.count == 2)
+        edited.inserts!.reverse()
+        precondition(identities() == initialHosts)
+        let removed = edited.inserts!.removeLast()
+        let added = Insert(path:plugin)
+        edited.inserts!.append(added)
+        let newHosts = identities()
+        let kept = edited.inserts![0].id
+        precondition(newHosts.count == 2 && newHosts[kept] == initialHosts[kept] && newHosts[added.id] != nil && newHosts[removed.id] == nil)
+        edited.inserts = []
+        precondition(identities().isEmpty)
+        print("PASS live VST3 add, reorder, replace and remove, retained host identity")
         let wav = tmp.appendingPathComponent("export.wav")
         try take.exportTake(wav)
         let recorded = try AVAudioFile(forReading:wav)
@@ -179,12 +195,33 @@ import AVFoundation
         packet([0xc4,11,0,0,3,0x39,0x20,10,0])
         packet([0xc4,15,0,0,3,0x3a,0x20,0,0,0x39,0x20,0,0])
         precondition(MixBus.allCases.map { model.settings.master($0) } == beforeKnob)
+        let savedMix = model.settings
+        var testMix = MatrixSettings()
+        testMix.slots = ["mic","pc2","soundpad","mix.Game"]
+        testMix.migrateTabs()
+        model.settings = testMix
+        for _ in 0..<10 {
+            for level:UInt8 in [0,25,100,75,0] {
+                for i in 0..<4 {
+                    let a = UInt8(0x2e+3*i)
+                    packet([0xc4,15,0,0,3,a,0x20,level,0,a-1,0x20,level,0])
+                    precondition(model.physical[i] == Int(level))
+                    let key = model.settings.source(for:model.slots[i])
+                    precondition(model.settings.route(key,model.bus).level == Float(level)/100)
+                }
+            }
+        }
+        print("PASS F1-F4 rapid interleaved HID packets, physical and mix endpoints")
+        model.settings = savedMix
         model.settings.migrateTabs()
         model.physical = [15,22,nil,nil]
         model.applyPositions()
         precondition(model.settings.route("mic",.headphone).level == 0.15)
         print("PASS knobs leave mixer levels unchanged, physical sync")
+        let outputBeforeShutdown = VirtualChannels.output()
         model.shutdown()
+        precondition(VirtualChannels.output() == outputBeforeShutdown)
+        print("PASS idle controller shutdown preserves current output")
         print("PASS legacy shortcuts, conflict, profile persistence, removal, VST bypass setting")
     }
 }

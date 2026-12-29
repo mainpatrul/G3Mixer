@@ -5,6 +5,23 @@ import CoreAudio
 @main struct MatrixTests {
     static func main() throws {
         do {
+            for failures in 0...4 {
+                var attempts = 0, repairs = 0
+                do {
+                    try MatrixEngine.startWithRouterRecovery(start:{
+                        attempts += 1
+                        if attempts <= failures { throw MatrixEngine.RouterUnavailable() }
+                    },repair:{ repairs += 1; return true })
+                    precondition(failures < 4)
+                } catch is MatrixEngine.RouterUnavailable { precondition(failures == 4) }
+                precondition(repairs == min(failures,3) && attempts == repairs+1)
+            }
+            do {
+                try MatrixEngine.startWithRouterRecovery(start:{ throw MatrixError.message("unrelated") },
+                                                         repair:{ preconditionFailure("unexpected repair") })
+                preconditionFailure()
+            } catch is MatrixError {}
+            print("PASS router startup retries transient errors only and stops after three repairs")
             precondition(G3ConnectionLevels.isMain("AppleUSBAudioEngine:Maono:G3:unit:1,2"))
             precondition(!G3ConnectionLevels.isMain("AppleUSBAudioEngine:Maono:G3:unit:4,5"))
             precondition(!G3ConnectionLevels.isMain("G3Router_UID"))

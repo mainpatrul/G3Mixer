@@ -6,7 +6,7 @@ import CoreAudio
     static func main() {
         let seconds = Int(CommandLine.arguments.dropFirst().first ?? "") ?? 600
         precondition((1...3600).contains(seconds))
-        for frames in [128, 512] {
+        for frames in [128, 256, 512] {
             let names = ["mic","pc2","music","chat","browser","game"]
             var config = MatrixSettings()
             for name in names {

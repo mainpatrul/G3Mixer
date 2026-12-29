@@ -49,6 +49,27 @@ final class MatrixEngine {
         routerIndex = index
         for (pair, name) in settings.routerSources.enumerated() { inputs.append((name, index, pair * 2)) }
     }
+    struct RouterUnavailable:Error, CustomStringConvertible {
+        var description:String { g3Text("G3 Router не принял маршруты. Повтори подключение.","G3 Router rejected the routing table. Reconnect the mixer.") }
+    }
+    // A visible stream is not proof that the driver's route table is usable.
+    // Retry only before activation, never while a route is in use.
+    static func startWithRouterRecovery(start:() throws -> Void, repair:() -> Bool) throws {
+        for attempt in 0...3 {
+            do { try start(); return }
+            catch let failure as RouterUnavailable {
+                guard attempt < 3, repair() else { throw failure }
+            }
+        }
+    }
+    static func readRouterMap(_ device:AudioObjectID) -> [String:Int]? {
+        var property = g3addr(0x6772746D)
+        var ref:Unmanaged<CFPropertyList>?
+        var size = UInt32(MemoryLayout.size(ofValue:ref))
+        let status = withUnsafeMutablePointer(to:&ref) { AudioObjectGetPropertyData(device,&property,0,nil,&size,$0) }
+        guard status == noErr else { return nil }
+        return ref?.takeRetainedValue() as? [String:Int]
+    }
     private func configureRouter(_ device: AudioObjectID, _ value: MatrixSettings) throws {
         var property = g3addr(0x6772746D)
         guard value.routerFits else { throw MatrixError.message("Нет свободной стереопары G3 Router. Объедини приложения в группу.") }
@@ -59,7 +80,9 @@ final class MatrixEngine {
         let status = withExtendedLifetime(dictionary) {
             withUnsafePointer(to: &ref) { AudioObjectSetPropertyData(device, &property, 0, nil, size, $0) }
         }
+        if status == kAudioHardwareUnspecifiedError { throw RouterUnavailable() }
         guard status == noErr else { throw MatrixError.message("G3 Router — ошибка назначения приложений \(status)") }
+        if proc == nil && Self.readRouterMap(device) != map { throw RouterUnavailable() }
     }
     private var outputs: [(MixBus, Int)] = []
     private var inputCount = 0
@@ -97,7 +120,18 @@ final class MatrixEngine {
     private var vst: [UUID:VSTWorker] = [:]
     private var dsp = MicDSP()
     // Keep audition audio out of all live input and send buffers, including plugin tails.
-    private var take = [Float]()
+    // Reserve virtual address space without touching 220 MiB on the first frame.
+    // The preview/export snapshots retain the allocation after a new take starts.
+    private final class TakeBuffer {
+        static let capacity = 96000 * 600
+        let data:UnsafeMutablePointer<Float>
+        init?() {
+            guard let p = calloc(Self.capacity,MemoryLayout<Float>.stride) else { return nil }
+            data = p.bindMemory(to:Float.self,capacity:Self.capacity)
+        }
+        deinit { free(data) }
+    }
+    private var take:TakeBuffer?
     private var takeLength = 0
     private var recording = false
     private var auditionIndex: Int?
@@ -111,7 +145,7 @@ final class MatrixEngine {
     }
     func beginTake() {
         endAudition()
-        let fresh = [Float](repeating:0,count:96000*600)
+        guard let fresh = TakeBuffer() else { return }
         lock.lock()
         take = fresh
         takeLength = 0
@@ -122,7 +156,7 @@ final class MatrixEngine {
         lock.lock()
         let samples = take, count = recording ? 0 : takeLength
         lock.unlock()
-        guard count > 0 else { throw MatrixError.message("Останови запись XLR перед экспортом") }
+        guard let samples, count > 0 else { throw MatrixError.message("Останови запись XLR перед экспортом") }
         // Stereo Float32 little-endian, 48 kHz. Atomic write keeps the previous file on failure.
         var wav = Data()
         func text(_ s:String) { wav.append(contentsOf:s.utf8) }
@@ -136,7 +170,7 @@ final class MatrixEngine {
         number(UInt16(3)); number(UInt16(2)); number(UInt32(48000)); number(UInt32(384000))
         number(UInt16(8)); number(UInt16(32)); text("fact"); number(UInt32(4)); number(UInt32(count/2))
         text("data"); number(length)
-        samples.withUnsafeBytes { wav.append(contentsOf:$0.prefix(count*4)) }
+        withExtendedLifetime(samples) { wav.append(contentsOf:UnsafeRawBufferPointer(start:samples.data,count:count*4)) }
         try wav.write(to:file,options:.atomic)
     }
     func finishTake() {
@@ -144,7 +178,7 @@ final class MatrixEngine {
     }
     func discardTake() {
         endAudition()
-        lock.lock(); recording = false; takeLength = 0; take = []; lock.unlock()
+        lock.lock(); recording = false; takeLength = 0; take = nil; lock.unlock()
     }
     func endAudition() {
         lock.lock()
@@ -163,10 +197,11 @@ final class MatrixEngine {
         let source = take
         preparing = count > 0
         lock.unlock()
-        guard count > 0 else { return }
+        guard let source, count > 0 else { return }
         previewQueue.async {
             do {
-                let samples = try Self.processTake(Array(source.prefix(count)),value,host)
+                let raw = withExtendedLifetime(source) { Array(UnsafeBufferPointer(start:source.data,count:count)) }
+                let samples = try Self.processTake(raw,value,host)
                 self.lock.lock()
                 defer { self.lock.unlock() }
                 guard token == self.previewGeneration else { return }
@@ -313,9 +348,44 @@ final class MatrixEngine {
     }
     var stemError:Bool { lock.lock(); defer { lock.unlock() }; return writeFailed }
     func update(_ value: MatrixSettings) {
+        apply(value, live:proc != nil)
+    }
+
+    // Serialized on the controller queue. Prepare hosts before taking the render lock.
+    private var hostPaths = [UUID:String]()
+    private var hostProfile = 0
+    private func apply(_ value:MatrixSettings, live:Bool,
+                       root:URL = g3ConfigDir, host:URL = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/g3-fx")) {
         let newTargets = levels(value)
+        let profile = value.profile ?? 0
+        var paths = [UUID:String]()
+        if live {
+            for fx in (value.inserts ?? []) + (value.strips?.values.flatMap { $0.effects } ?? []) {
+                paths[fx.id] = fx.path
+            }
+        }
+        var workers = vst
+        var retired = [VSTWorker]()
+        if paths != hostPaths || profile != hostProfile {
+            for (id,worker) in vst where profile != hostProfile || paths[id] != hostPaths[id] {
+                retired.append(worker)
+                workers[id] = nil
+            }
+            vstFailure = ""
+            for (id,path) in paths where workers[id] == nil {
+                let preset = root.appendingPathComponent("presets/\(profile)/\(id.uuidString).bin")
+                do { workers[id] = try VSTWorker(path:path,preset:preset,executable:host) }
+                catch { vstFailure = "Не загружен " + (path as NSString).lastPathComponent }
+            }
+            hostPaths = paths
+            hostProfile = profile
+        }
         lock.lock()
-        defer { lock.unlock() }
+        defer {
+            lock.unlock()
+            for worker in retired { worker.stop() }
+        }
+        vst = workers
         settings = value
         for (raw,_,_) in inputs {
             let key = value.source(for:raw)
@@ -449,12 +519,7 @@ final class MatrixEngine {
             targets = gains
             peaks = Dictionary(inputs.map { ($0.0, Float(0)) }, uniquingKeysWith: max)
             callbacks = 0; topologyErrors = 0
-            update(value)
-            for item in (value.inserts ?? []) + (value.strips?.values.flatMap { $0.effects } ?? []) {
-                let preset = g3ConfigDir.appendingPathComponent("presets/\(value.profile ?? 0)/\(item.id.uuidString).bin")
-                do { vst[item.id] = try VSTWorker(path: item.path, preset: preset) }
-                catch { vstFailure = "Не загружен " + (item.path as NSString).lastPathComponent }
-            }
+            apply(value, live:true)
             let block: AudioDeviceIOBlock = { [weak self] _, input, _, output, _ in self?.render(input, output) }
             let err = AudioDeviceCreateIOProcIDWithBlock(&proc, id, nil, block)
             guard err == 0, let proc else { throw MatrixError.message("IOProc: \(err)") }
@@ -495,11 +560,11 @@ final class MatrixEngine {
             if routerChanging && source.1 == routerIndex { continue }
             let stride = Int(ins[source.1].mNumberChannels)
             let p = ins[source.1].mData!.assumingMemoryBound(to: Float.self).advanced(by: source.2)
-            if recording && source.0 == "mic" {
-                let count = min(frames*2,take.count-takeLength)
-                for n in 0..<count { take[takeLength+n] = p[n].isFinite ? p[n] : 0 }
+            if recording && source.0 == "mic", let take {
+                let count = min(frames*2,TakeBuffer.capacity-takeLength)
+                for n in 0..<count { take.data[takeLength+n] = p[n].isFinite ? p[n] : 0 }
                 takeLength += count
-                if takeLength == take.count { recording = false }
+                if takeLength == TakeBuffer.capacity { recording = false }
             }
             if source.0 == "mic", ai != nil || !vst.isEmpty {
                 micScratch.update(from: p, count: frames * 2)
@@ -779,10 +844,14 @@ final class MatrixEngine {
         for i in voices.indices { paused[i] = 0; generations[i] += 1; loading[i] = false; voices[i] = Voice() }
         pitch = VoicePitch(); gateGain = 1
         hpX = [0, 0]; hpY = [0, 0]; lock.unlock()
-        for fx in vst.values { fx.stop() }; vst.removeAll(); dsp = MicDSP(); vstFailure = ""
+        for fx in vst.values { fx.stop() }; vst.removeAll(); hostPaths.removeAll(); dsp = MicDSP(); vstFailure = ""
         ai?.stop(); ai = nil
     }
     #if MATRIX_TESTS
+    func testHosts(_ value:MatrixSettings, root:URL, host:URL) -> [UUID:ObjectIdentifier] {
+        apply(value,live:true,root:root,host:host)
+        return vst.mapValues { ObjectIdentifier($0) }
+    }
     func testPad(_ pad: Int, _ mode: String, _ samples: [Float]) {
         voices[pad] = Voice(samples: samples, mode: mode)
     }

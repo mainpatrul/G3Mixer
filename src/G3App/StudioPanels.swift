@@ -182,3 +182,92 @@ struct PanelChoice<Value:Hashable>: View {
         }
     }
 }
+
+// A profile preview. Only the nine known color zones and the ring send commands.
+struct G3LightingPanel: View {
+    @Binding var zone:Int
+    let tint:(Int)->Color
+    let name:(Int)->String
+    let positions:[Int?]
+    let mode:Int
+    let modes:[(Int,String)]
+    let setMode:(Int)->Void
+
+    private func key(_ i:Int, icon:String? = nil) -> some View {
+        let c = tint(i)
+        return Button { zone = i } label: {
+            ZStack {
+                RoundedRectangle(cornerRadius:7).fill(c.opacity(0.13))
+                if let icon { Image(systemName:icon) }
+                else { Text(name(i)).bold().font(.caption) }
+            }
+            .foregroundStyle(c).frame(width:40,height:26)
+            .overlay(RoundedRectangle(cornerRadius:7).stroke(zone == i ? Color.white : c.opacity(0.65),lineWidth:zone == i ? 2 : 1))
+            .shadow(color:c.opacity(0.3),radius:4)
+        }.buttonStyle(.plain).help(name(i)).accessibilityLabel(name(i))
+    }
+    @State private var showModes = false
+    private var dial:some View {
+        let fixed:[Color] = [.orange,.green,.purple,.red]
+        let c:Color = mode < 0 ? .gray : fixed[max(0,mode-3)%4]
+        let stops:[Color] = (0...2).contains(mode) ? [.orange,.pink,.purple,.cyan,.orange] : [c,c]
+        return Button { showModes.toggle() } label: {
+            Circle().fill(LinearGradient(colors:[.white.opacity(0.25),.black],startPoint:.topLeading,endPoint:.bottomTrailing))
+                .overlay(Circle().strokeBorder(AngularGradient(colors:stops,center:.center),lineWidth:3).opacity(mode == -1 ? 0.1 : 1))
+                .overlay(Capsule().fill(.white).frame(width:3,height:9).offset(y:-19))
+                .frame(width:60,height:60).contentShape(Circle())
+        }.buttonStyle(.plain)
+        .help(g3Text("Световое кольцо","Light ring"))
+        .accessibilityLabel(g3Text("Световое кольцо","Light ring"))
+        .popover(isPresented:$showModes) {
+            VStack(alignment:.leading,spacing:4) {
+                ForEach(modes,id:\.0) { item in
+                    Button {
+                        setMode(item.0)
+                        showModes = false
+                    } label: {
+                        Label(item.1,systemImage:mode == item.0 ? "checkmark.circle.fill" : "circle")
+                    }.buttonStyle(.plain)
+                }
+            }.padding()
+        }
+    }
+    var body:some View {
+        HStack(spacing:18) {
+            VStack(spacing:12) {
+                HStack(spacing:14) {
+                    Text("G3").font(.headline.weight(.black)).foregroundStyle(.secondary)
+                    key(0,icon:"antenna.radiowaves.left.and.right")
+                    key(1,icon:"headphones")
+                    key(2,icon:"bubble.left.fill")
+                }
+                HStack(spacing:12) {
+                    ForEach(0..<4,id:\.self) { i in
+                        VStack(spacing:9) {
+                            let percent = positions.indices.contains(i) ? positions[i] ?? 50 : 50
+                            ZStack {
+                                Capsule().fill(.black).frame(width:6,height:75)
+                                ForEach(0..<7,id:\.self) { n in
+                                    Rectangle().fill(.white.opacity(0.3)).frame(width:4,height:1).offset(x:-11,y:CGFloat(n-3)*10)
+                                }
+                                RoundedRectangle(cornerRadius:3)
+                                    .fill(LinearGradient(colors:[.white,.gray,.white],startPoint:.top,endPoint:.bottom))
+                                    .frame(width:31,height:15).overlay(Rectangle().fill(.black).frame(height:2))
+                                    .offset(y:CGFloat(50-percent)*0.61)
+                            }.frame(width:40,height:78)
+                            key(i.isMultiple(of:2) ? 3 : 4,icon:i.isMultiple(of:2) ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        }
+                    }
+                }
+            }
+            Divider().frame(height:134)
+            VStack(spacing:10) {
+                dial
+                HStack { key(5); key(6) }
+                HStack { key(7); key(8) }
+            }
+        }.padding(17)
+         .background(LinearGradient(colors:[Color(white:0.19),Color(white:0.065)],startPoint:.topLeading,endPoint:.bottomTrailing),in:RoundedRectangle(cornerRadius:18))
+         .overlay(RoundedRectangle(cornerRadius:18).stroke(.white.opacity(0.14)))
+    }
+}

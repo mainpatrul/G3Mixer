@@ -12,7 +12,13 @@ Install the package, restart macOS and connect the G3 through PC-1. Open G3 Mixe
 
 Each bus has its own channel order and levels. The first four channels follow F1–F4 and their mute buttons. Drag a channel by its title. Select G3 Stream in OBS and G3 Chat as the voice input when using the chat mix. Keep the conference output out of its own input mix.
 
-## Version 0.3.0
+## Version 0.3.1
+
+- Lower the headphone volume before connecting. Detection sets the main G3 input and output to 0 dB. The physical G3 is preferred when exiting from Router.
+- Idle sessions leave active channels alone. If route assignment fails with 2003329396 at startup, the mixer can restart Router and retry.
+- Edit VST3 chains while connected. Disconnect before importing or exporting chains. Select a lighting zone or ring in Settings.
+
+## Features
 
 - Open the channel controls for color, name and processing. App launch rules and the experimental PC-2 send live in Settings → Automation. Sending is off by default. Check the remote device before relying on it.
 - WAV records all input lanes, including muted microphones, after processing and before faders. Stop recording before changing routing. Only record with permission.

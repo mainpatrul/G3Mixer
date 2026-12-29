@@ -94,12 +94,13 @@ final class VirtualChannelSession {
         guard process.isRunning else { throw MatrixError.message("G3 · Audio helper unavailable") }
     }
     func end() {
-        if let child, child.isRunning {
-            try? writer?.close()
-            child.waitUntilExit()
-        }
+        // An idle controller (including previews/tests) never owns another session's HAL endpoints.
+        guard let process = child else { return }
+        try? writer?.close()
+        if process.isRunning { process.waitUntilExit() }
         writer = nil
         child = nil
-        VirtualChannels.publish(false)
+        // The helper unpublishes on EOF. Only repair an abnormal exit.
+        if process.terminationStatus != 0 { VirtualChannels.publish(false) }
     }
 }

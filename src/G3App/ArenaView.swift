@@ -312,11 +312,17 @@ final class ArenaController: ObservableObject {
     private let queue = DispatchQueue(label: "g3.matrix.control", qos: .userInitiated)
     private let engine = MatrixEngine()
     private let channelsSession = VirtualChannelSession()
+    private var publishingChannels = false
     private func enableChannels() {
+        #if !STUDIO_PREVIEW
+        guard !publishingChannels else { return }
+        publishingChannels = true
         queue.async {
+            defer { DispatchQueue.main.async { self.publishingChannels = false } }
             do { try self.channelsSession.activate() }
             catch { DispatchQueue.main.async { self.displayWarning = String(describing:error) } }
         }
+        #endif
     }
     private let hid = G3HID()
     private var positionTimer: Timer?
@@ -667,7 +673,9 @@ final class ArenaController: ObservableObject {
         }
         connected = hid.isConnected
         if !connected { levelSession += 1 }
+        #if !STUDIO_PREVIEW
         if detected && !asleep { prepareLevels() }
+        #endif
         if !connected {
             offerConnection = false
         } else if detected && !asleep && !running && !wantsMixer && !awaitingDevice {
@@ -789,10 +797,19 @@ final class ArenaController: ObservableObject {
         DispatchQueue.main.async { self.capturing = false; self.recordingTake = false; self.playingTake = false }
         return warning
     }
+    private var lastRouterRepair = -Double.infinity
     private func startConfigured(_ value: MatrixSettings) throws {
         if let warning = stopConfigured() { throw MatrixError.message(warning) }
         do {
-            try engine.start(value, monitor: true)
+            let canRepair = ProcessInfo.processInfo.systemUptime-lastRouterRepair > 30
+            try MatrixEngine.startWithRouterRecovery(start:{
+                try engine.start(value,monitor:true)
+            },repair:{
+                guard canRepair else { return false }
+                lastRouterRepair = ProcessInfo.processInfo.systemUptime
+                engine.stop()
+                return VirtualChannels.recoverRouter()
+            })
             if value.ai == true { try engine.configureAI(true, library: aiLibrary, model: aiModel) }
             let deadline = ProcessInfo.processInfo.systemUptime + 3
             var healthy = false
@@ -840,6 +857,13 @@ final class ArenaController: ObservableObject {
             defaults.removeObject(forKey:"g3.wasActive")
             settings.pc2OutputSource = nil
             status = g3Text("Прошлый сеанс прерван. Проверь выходы и подключись снова.","Session interrupted. Check outputs before reconnecting.")
+        }
+        #endif
+        #if !STUDIO_PREVIEW
+        // Explicit one-shot relaunch after replacing a running app. Normal launches still ask.
+        if CommandLine.arguments.contains("--resume-mixer") {
+            wantsMixer = true
+            awaitingDevice = true
         }
         #endif
         updates.check(automatic:true)
@@ -984,8 +1008,8 @@ final class ArenaController: ObservableObject {
                 self.enableChannels()
             }
             if self.awaitingDevice && self.retries >= 30 && !self.busy && !self.asleep &&
-                self.readyForAudio(Set(matrixDevices().compactMap(g3deviceName))) {
-                if self.wantsMixer && ProcessInfo.processInfo.systemUptime-self.lastRecovery >= 30 {
+                self.readyForAudio(self.deviceNames) {
+                if self.wantsMixer && ProcessInfo.processInfo.systemUptime-self.lastRecovery >= 5 {
                     self.lastRecovery = ProcessInfo.processInfo.systemUptime
                     self.start(recovering:true)
                 }
@@ -1160,8 +1184,11 @@ final class ArenaController: ObservableObject {
                     guard cycle == self.recoveryID else { return }
                     self.busy = false; self.status = String(describing:error)
                     self.running = false; self.hostActive = false
-                    self.awaitingDevice = recovering
-                    self.wantsMixer = recovering
+                    // Persistent property failure needs a manual retry, not an endless
+                    // cycle of helper restarts and UI invalidations.
+                    let resume = recovering && !(error is MatrixEngine.RouterUnavailable)
+                    self.awaitingDevice = resume
+                    self.wantsMixer = resume
                 }
             }
         }
@@ -1179,11 +1206,15 @@ final class ArenaController: ObservableObject {
     }
     func shutdown() {
         levelSession += 1
+        #if !STUDIO_PREVIEW
         UserDefaults.standard.removeObject(forKey:"g3.wasActive")
+        #endif
         observers.forEach { NotificationCenter.default.removeObserver($0); NSWorkspace.shared.notificationCenter.removeObserver($0) }
         for monitor in [keyMonitor,wheelMonitor,outsideWheel].compactMap({$0}) { NSEvent.removeMonitor(monitor) }
         positionTimer?.invalidate()
+        #if !STUDIO_PREVIEW
         if saveTimer != nil { saveTimer?.invalidate(); settings.save() }
+        #endif
         meters?.invalidate()
         hotkeys.forEach { UnregisterEventHotKey($0) }
         if let eventHandler { RemoveEventHandler(eventHandler) }
@@ -1690,14 +1721,15 @@ struct ArenaView: View {
     private var ringOptions:[(Int,String)] {
         [(-2,g3Text("Не менять","Keep current")),(-1,g3Text("Выключить","Turn off"))] + ringNames.enumerated().map { ($0.offset,$0.element) }
     }
+    private func setRing(_ value:Int) {
+        model.settings.ringEffect = value == -2 ? nil : value
+        if value >= -1 { model.settings.breathing = false }
+        model.commit()
+    }
     private var hardwareLights: some View {
         VStack(alignment:.leading,spacing:9) {
             Toggle(g3Text("При обнаружении копировать цвета G3 в неактивный профиль","Read device colors into the idle profile on detection"),isOn:$syncLights)
-            PanelChoice(title:g3Text("Световое кольцо","Light ring"),selection:Binding(get:{model.settings.ringEffect ?? -2},set:{ value in
-                model.settings.ringEffect = value == -2 ? nil : value
-                if value >= -1 { model.settings.breathing = false }
-                model.commit()
-            }),options:ringOptions)
+            PanelChoice(title:g3Text("Световое кольцо","Light ring"),selection:Binding(get:{model.settings.ringEffect ?? -2},set:setRing),options:ringOptions)
             PanelChoice(title:g3Text("Monitor и NR в выключенном состоянии","Inactive Monitor and NR buttons"),selection:Binding(get:{model.settings.inactiveKeyColor ?? -1},set:{ value in
                 model.settings.inactiveKeyColor = value < 0 ? nil : value
                 model.commit()
@@ -1747,29 +1779,10 @@ struct ArenaView: View {
         let rgb = n == 7 && i < 3 ? 0x01fff7 : colors[n]
         return Color(red:Double(rgb>>16)/255,green:Double((rgb>>8)&255)/255,blue:Double(rgb&255)/255)
     }
-    private func zoneButton(_ i:Int,_ name:String) -> some View {
-        Button { zone = i } label: {
-            Text(name).font(.caption.bold()).lineLimit(1).frame(maxWidth:.infinity).frame(height:29)
-                .foregroundStyle(lightTint(i)).background(lightTint(i).opacity(0.16),in:RoundedRectangle(cornerRadius:7))
-                .overlay(RoundedRectangle(cornerRadius:7).stroke(zone == i ? .white : lightTint(i).opacity(0.45),lineWidth:zone == i ? 2 : 1))
-        }.buttonStyle(.plain).help(zoneName(i))
-    }
     private var lightingMap: some View {
         HStack(spacing:22) {
-            VStack(spacing:9) {
-                HStack { ForEach(0..<3,id:\.self) { i in zoneButton(i,zoneName(i)) } }
-                HStack(spacing:14) {
-                    ForEach(0..<4,id:\.self) { i in
-                        VStack(spacing:6) {
-                            Capsule().fill(.black).frame(width:6,height:60)
-                                .overlay { RoundedRectangle(cornerRadius:3).fill(.gray).frame(width:30,height:14).offset(y:CGFloat(i%2)*18-9) }
-                            zoneButton(i%2 == 0 ? 3 : 4,i%2 == 0 ? "M" : "♪")
-                        }
-                    }
-                    VStack { HStack { zoneButton(5,"P1"); zoneButton(6,"P2") }
-                             HStack { zoneButton(7,"P3"); zoneButton(8,"P4") } }.frame(width:110)
-                }
-            }.padding(15).frame(width:355).background(.black.opacity(0.4),in:RoundedRectangle(cornerRadius:14))
+            G3LightingPanel(zone:$zone,tint:lightTint,name:zoneName,positions:model.physical,
+                            mode:model.settings.ringEffect ?? -2,modes:ringOptions,setMode:setRing)
             VStack(alignment:.leading,spacing:11) {
                 HStack { Circle().fill(lightTint(zone)).frame(width:12,height:12); Text(zoneName(zone)).bold() }
                 HStack(spacing:9) { ForEach(MatrixSettings.palette(zone),id:\.self) { n in swatch(zone,n) } }
@@ -1777,7 +1790,7 @@ struct ArenaView: View {
                     model.settings.lights?.removeValue(forKey:String(zone))
                     model.commit()
                 }.disabled(model.settings.lights?[String(zone)] == nil)
-                Text(g3Text("M и ♪ задают цвета выключенного и включённого звука для всех четырёх кнопок.","M and ♪ set muted and active colors for all four buttons.")).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                Text(g3Text("Два значка динамика показывают цвета всех четырёх кнопок при выключенном и включённом звуке.","Speaker icons set muted and active colors for all four buttons.")).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             }
         }
     }
@@ -2595,13 +2608,14 @@ struct ArenaView: View {
                         }
                         Spacer()
                         Button("Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:path)]) }
-                        Button(g3Text("Добавить","Add")) { appendPlugin(path); managing = false }.disabled(model.running || model.busy || !FileManager.default.fileExists(atPath:path))
+                        Button(g3Text("Добавить","Add")) { appendPlugin(path); managing = false }.disabled(chainLocked || (model.settings.inserts?.count ?? 0) >= 64 || !FileManager.default.fileExists(atPath:path))
                     }.padding(7)
                 }
             }
         }.padding(20).frame(width:650,height:410)
     }
     private func appendPlugin(_ path:String) {
+        guard !chainLocked, (model.settings.inserts?.count ?? 0) < 64 else { return }
         model.settings.inserts = (model.settings.inserts ?? []) + [Insert(path:path)]
         model.commit()
     }
@@ -2627,16 +2641,16 @@ struct ArenaView: View {
                 Text(g3Text("Запись до эффектов и Mute. Проба с VST3 звучит только в наушниках.","Recording happens before processing and mute. Listen with saved VST3 settings in headphones while Stream and Chat stay live.")).font(.caption).foregroundStyle(.secondary)
                 if !model.takeError.isEmpty { Text(model.takeError).foregroundStyle(.orange) }
             }.padding(12).background(.white.opacity(0.06),in:RoundedRectangle(cornerRadius:10))
-            Text(g3Text("Отключи микшер для изменения порядка. Перетащи эффект за номер.","Disconnect to add and reorder effects. Connect to open the editor. Settings are saved in the profile.")).foregroundStyle(.secondary)
+            Text(g3Text("Перетащи эффект за номер. Для импорта и экспорта отключи микшер.","Drag an effect by its number. Disconnect to import or export.")).foregroundStyle(.secondary)
             HStack {
                 Menu(g3Text("Добавить эффект","Add effect")) {
                     ForEach(plugins,id: \.self) { path in Button((path as NSString).lastPathComponent) { appendPlugin(path) } }
                     Button(g3Text("Выбрать файл…","Choose file…")) { choosePlugin() }
-                }.frame(width:210)
+                }.frame(width:210).disabled((model.settings.inserts?.count ?? 0) >= 64)
                 Button(g3Text("Менеджер…","Manage…")) { scan(); managing = true }.sheet(isPresented:$managing) { pluginManager }
-                Button(g3Text("Импорт…","Import…")) { exchangeChain(importing:true) }
-                Button(g3Text("Экспорт…","Export…")) { exchangeChain(importing:false) }
-            }.disabled(model.running || model.busy || model.awaitingDevice)
+                Button(g3Text("Импорт…","Import…")) { exchangeChain(importing:true) }.disabled(model.running)
+                Button(g3Text("Экспорт…","Export…")) { exchangeChain(importing:false) }.disabled(model.running)
+            }.disabled(chainLocked)
             if !chainMessage.isEmpty { Text(chainMessage).font(.caption).textSelection(.enabled) }
             let chain = model.settings.inserts ?? []
             ForEach(chain) { fx in
@@ -2649,7 +2663,7 @@ struct ArenaView: View {
             Text(model.pluginStatus).font(.caption)
         }
     }
-    private var chainLocked:Bool { model.running || model.busy || model.awaitingDevice }
+    private var chainLocked:Bool { model.busy || model.awaitingDevice || model.playingTake || model.recordingTake }
     private func modify(_ fx:Insert,_ edit:(inout [Insert],Int)->Void) {
         var list = model.settings.inserts ?? []
         guard let i = list.firstIndex(where:{$0.id == fx.id}) else { return }

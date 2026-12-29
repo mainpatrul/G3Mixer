@@ -1,4 +1,4 @@
-# G3 Mixer 0.3.0 и Arena 3.3.2 для Windows
+# G3 Mixer 0.3.1 и Arena 3.3.2 для Windows
 
 Сравнение с локальным MaonoArena.exe версии 3.3.2 и записью USB. SHA-256 исполняемого файла — `1eefa8dfa46f1b4e74a62753469c7a0181116e338b69b5d0952252aef7823b91`. Это статическая проверка. Arena на Windows в ходе этого сравнения не запускалась. [Описание маршрутизации Maono](https://faq.maono.com/docs/MAONO-G3-Hardware-Introduction%C2%A0).
 

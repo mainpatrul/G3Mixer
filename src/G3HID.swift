@@ -79,7 +79,6 @@ final class G3HID {
             }
         }
     }
-    var onCandidate: ((UInt16,Int)->Void)?
     var onRead: ((UInt16,Int)->Void)?
     private var attached: IOHIDDevice?
     private var requestID = 0
@@ -277,9 +276,6 @@ final class G3HID {
             } else if g3StateAddresses.contains(addr) {
                 // state mirrors (button LED state etc.) — not interesting
             } else {
-                if (0x2000...0x20ff).contains(addr), !Self.reads.contains(addr), value == 1 || value == 2 {
-                    onCandidate?(addr,Int(value))
-                }
                 unknown.append(String(format: "0x%04x=%d", addr, value))
             }
 
@@ -289,22 +285,6 @@ final class G3HID {
         }
     }
 
-}
-
-// Learn only unknown, checksum-validated notifications. Require two complete cycles.
-struct EncoderLearner {
-    private var down:UInt16?
-    private var prior:UInt16?
-    mutating func released(_ address:UInt16,_ value:Int) -> Bool {
-        if value == 2 { down = address; return false }
-        defer { down = nil }
-        return value == 1 && down == address
-    }
-    mutating func accept(_ address:UInt16,_ value:Int) -> Bool {
-        guard released(address,value) else { return false }
-        defer { prior = address }
-        return prior == address
-    }
 }
 
 // Arena 3.3.2 at 0x140138803: only a press advances the standard DSP cycle.

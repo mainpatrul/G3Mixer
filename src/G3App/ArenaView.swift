@@ -21,14 +21,21 @@ extension MixerShortcut {
     }
 }
 
+// Audio meters tick independently so a peak never rebuilds the mixer controls.
+private final class PeakLevels: ObservableObject {
+    @Published var values: [String:Float] = [:]
+}
+private struct LiveMeter<Content: View>: View {
+    @ObservedObject var levels: PeakLevels
+    @ViewBuilder let content: ([String:Float]) -> Content
+    var body: some View { content(levels.values) }
+}
+
 final class ArenaController: ObservableObject {
     let updates = ReleaseCheck()
     @Published var frequencies:[Float] = []
     @Published var warnings:[String] = []
     @Published var notice = ""
-    @Published var learning = false
-    @Published var learned = UserDefaults.standard.integer(forKey:"g3.encoderButton")
-    private var learner = EncoderLearner()
     private var lightingCycle = 0
     private var noticeToken = 0
     private func notify(_ text:String) {
@@ -38,11 +45,6 @@ final class ArenaController: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline:.now()+4) { [weak self] in
             if self?.noticeToken == token { self?.notice = "" }
         }
-    }
-    func learnButton(_ on:Bool) {
-        learning = on; learner = EncoderLearner()
-        learned = 0
-        UserDefaults.standard.removeObject(forKey:"g3.encoderButton")
     }
     func focusSpectrum(_ key:String?) { queue.async { self.engine.analyze(key) } }
     func restoreCheckpoint() {
@@ -109,7 +111,11 @@ final class ArenaController: ObservableObject {
         }
     }
     @Published var status = g3Text("Микшер остановлен","Mixer stopped")
-    @Published var peaks: [String: Float] = [:]
+    fileprivate let peakLevels = PeakLevels()
+    var peaks: [String:Float] {
+        get { peakLevels.values }
+        set { peakLevels.values = newValue }
+    }
     var slots: [String] { settings.layout(bus) }
     fileprivate(set) var icons: [String:NSImage] = [:]
     private func cacheIcon(_ id: String, path: String? = nil) {
@@ -449,7 +455,6 @@ final class ArenaController: ObservableObject {
     private var asleep = false
     private var recoveryID = 0
     private var wantsMixer = false
-    @Published var encoderValue: Int?
     @Published var deviceNames = Set<String>()
     @Published var aiOverloaded = false
     private var readingMeters = false
@@ -471,7 +476,6 @@ final class ArenaController: ObservableObject {
     }
     private func readHardware() {
         physical = Array(repeating:nil,count:4)
-        encoderValue = nil
         firmware = ""
         deviceLights.removeAll()
         hardwareMonitor = nil
@@ -480,7 +484,6 @@ final class ArenaController: ObservableObject {
         controlCycle += 1; pendingControl = nil; updatingControl = false; controlMessage = ""
         let detected = !connected && hid.isConnected
         if connected != hid.isConnected {
-            learner = EncoderLearner(); learning = false
             notify(hid.isConnected ? g3Text("G3 обнаружена","G3 detected") : g3Text("G3 отключена","G3 disconnected"))
         }
         connected = hid.isConnected
@@ -661,19 +664,6 @@ final class ArenaController: ObservableObject {
         }
         #endif
         updates.check(automatic:true)
-        hid.onCandidate = { [weak self] address,value in
-            guard let self, self.connected, !self.asleep else { return }
-            if self.learning {
-                if self.learner.accept(address,value) {
-                    self.learned = Int(address); self.learning = false
-                    UserDefaults.standard.set(Int(address),forKey:"g3.encoderButton")
-                }
-            } else if self.running, !self.busy, Int(address) == self.learned,
-                      self.learner.released(address,value), let n = self.settings.encoderBus,
-                      let selected = n == -1 ? self.bus : MixBus(rawValue:n) {
-                self.master(selected) { $0.muted.toggle() }
-            }
-        }
         refresh()
         hid.onEvent = { [weak self] event in self?.handle(event) }
         hid.onVersion = { [weak self] value in self?.firmware = value }
@@ -1168,17 +1158,6 @@ final class ArenaController: ObservableObject {
         guard !asleep, !awaitingDevice, !exchangingProfile else { return }
         guard connected || running else { return }
         switch event {
-        case .fader(5, let value):
-            guard (0...100).contains(value) else { return }
-            encoderValue = value
-            guard running, !busy, let target = settings.encoderBus,
-                  let selected = target == -1 ? bus : MixBus(rawValue:target) else { return }
-            var masters = settings.masters ?? [:]
-            var route = settings.master(selected)
-            route.level = Float(value)/100
-            masters[selected.rawValue] = route
-            settings.masters = masters
-            commit(deferSave:true)
         case .fader(let index, let value) where (1...4).contains(index):
             guard physical[index-1] != value else { return }
             physical[index-1] = value
@@ -1350,10 +1329,67 @@ struct ArenaView: View {
             model.exchangeProfile(url:url,importingFile:false,plugins:[])
         }
     }
+    private var settingsItems: [(Int,String,String)] {
+        [(0,g3Text("Подсветка","Lighting"),"lightbulb"),
+         (1,g3Text("Микрофон","Microphone"),"mic"),
+         (2,"VST3","waveform"),
+         (3,g3Text("Приложение","General"),"gearshape"),
+         (5,g3Text("Автоматика","Automation"),"bolt"),
+         (4,g3Text("Диагностика","Diagnostics"),"stethoscope")]
+    }
+    private var settingsNavigation: some View {
+        VStack(alignment:.leading,spacing:6) {
+            Button { page = 0 } label: {
+                Label(g3Text("К микшеру","Back to mixer"),systemImage:"chevron.left")
+                    .font(.headline).padding(10)
+            }.buttonStyle(.plain)
+            Divider()
+            ForEach(settingsItems,id:\.0) { item in
+                let selected = settingsPage == item.0
+                Button { settingsPage = item.0 } label: {
+                    HStack(spacing:9) {
+                        Image(systemName:item.2).frame(width:18)
+                        Text(item.1).font(.system(size:13,weight:.medium))
+                        Spacer(minLength:0)
+                    }.padding(11).foregroundStyle(selected ? Color.black : Color.white)
+                        .background(selected ? accent : .clear,in:RoundedRectangle(cornerRadius:10))
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
+            Spacer()
+        }
+    }
+    private func settingsBlock<Content:View>(_ title:String,_ symbol:String,@ViewBuilder content:()->Content) -> some View {
+        VStack(alignment:.leading,spacing:12) {
+            Label(title,systemImage:symbol).font(.headline).foregroundStyle(accent)
+            content()
+        }.padding(15).frame(maxWidth:.infinity,alignment:.leading)
+            .background(.white.opacity(0.055),in:RoundedRectangle(cornerRadius:12))
+    }
+    private var settingsContent: some View {
+        VStack(alignment:.leading,spacing:14) {
+            HStack {
+                Text(g3Text("Настройки","Settings")).foregroundStyle(.secondary)
+                Image(systemName:"chevron.right").font(.caption).foregroundStyle(.secondary)
+                Text(settingsItems.first { $0.0 == settingsPage }?.1 ?? "").font(.title3.bold())
+                Spacer()
+                Button { page = 0 } label: { Image(systemName:"xmark.circle.fill").font(.title2) }
+                    .buttonStyle(.plain).foregroundStyle(.secondary).help(g3Text("Закрыть настройки","Close settings"))
+            }
+            switch settingsPage {
+            case 0: lights
+            case 1: voice
+            case 2: settingsBlock(g3Text("Эффекты XLR","XLR effects"),"waveform") { effects }
+            case 3: softwareSettings
+            case 4: diagnostics
+            default: automation
+            }
+        }.toggleStyle(.switch).tint(accent)
+    }
     private var diagnostics: some View {
         VStack(alignment:.leading,spacing:7) {
             HStack {
-                Text(g3Text("Диагностика","Diagnostics")).font(.title2.bold())
+                Label(g3Text("Устройства и доступ","Devices and permissions"),systemImage:"cable.connector").font(.headline).foregroundStyle(accent)
                 Spacer()
                 Button(g3Text("Прочитать G3","Read G3")) { model.rescanHardware() }.disabled(!model.connected || model.busy)
             }
@@ -1382,24 +1418,7 @@ struct ArenaView: View {
             Button(g3Text("Применить положения F1–F4 к выбранному миксу","Apply F1–F4 positions to the selected mix")) { model.applyPositions() }
                 .disabled(model.busy || model.awaitingDevice || model.physical.contains(nil))
             Toggle(g3Text("Брать уровни с фейдеров при подключении и после сна","Use physical fader positions on connection and wake"),isOn:Binding(get:{model.settings.followPhysical == true},set:{model.settings.followPhysical = $0; model.commit()}))
-            HStack {
-                Picker(g3Text("Энкодер G3 · эксперимент","G3 encoder · experimental"),selection:Binding(get:{model.settings.encoderBus ?? -2},set:{model.settings.encoderBus = $0 == -2 ? nil : $0; model.commit()})) {
-                    Text(g3Text("Выкл","Off")).tag(-2)
-                    Text(g3Text("Выбранный микс","Selected mix")).tag(-1)
-                    ForEach(order,id:\.rawValue) { b in Text(title(b)).tag(b.rawValue) }
-                }.frame(width:410)
-                Spacer()
-                Text(model.encoderValue.map { String($0)+"%" } ?? "—").monospacedDigit()
-            }
-            HStack {
-                Button(model.learning ? g3Text("Отмена","Cancel") : g3Text("Обучить нажатию","Learn press")) { model.learnButton(!model.learning) }.disabled(!model.connected)
-                if model.learning { Text(g3Text("Дважды нажми и отпусти энкодер","Press and release the encoder twice")) }
-                if model.learned != 0 {
-                    Text(String(format:"Mute · 0x%04X",model.learned))
-                    Button(g3Text("Забыть","Forget")) { model.learnButton(false) }
-                }
-            }
-            Text(g3Text("Вращение задаёт абсолютную громкость микса. Сначала проверь показания при выключенном назначении.","Rotation sets the absolute mix volume. Check the reading with assignment off first.")).font(.caption).foregroundStyle(.secondary)
+
         }
     }
     private func diagnosticRow(_ name:String,_ ok:Bool) -> some View {
@@ -1412,55 +1431,59 @@ struct ArenaView: View {
     }
     private var softwareSettings: some View {
         VStack(alignment:.leading,spacing:16) {
-            UpdatePanel(checker:model.updates)
-            HStack {
-                Text(g3Text("Ширина канала","Channel width"))
-                Slider(value:$channelWidth,in:141...220,step:1).frame(width:180)
-                Text("\(Int(channelWidth)) pt")
-                Button(g3Text("Сбросить","Reset")) { channelWidth = 141 }
-            }
-            Button(g3Text("Восстановить резервную копию профиля…","Restore profile backup…")) { restoring = true }
-                .disabled(model.busy || model.running || model.awaitingDevice)
-                .confirmationDialog(g3Text("Заменить текущие настройки профиля?","Replace current profile settings?"),isPresented:$restoring) {
-                    Button(g3Text("Восстановить","Restore")) { model.restoreCheckpoint() }
+            settingsBlock(g3Text("Интерфейс","Interface"),"macwindow") {
+                HStack {
+                    Text(g3Text("Ширина канала","Channel width"))
+                    Slider(value:$channelWidth,in:141...220,step:1).frame(width:180)
+                    Text("\(Int(channelWidth)) pt")
+                    Button(g3Text("Сбросить","Reset")) { channelWidth = 141 }
                 }
-            Picker(g3Text("Язык","Language"),selection:$language) {
-                Text("Русский").tag("ru")
-                Text("English").tag("en")
-            }.pickerStyle(.segmented).frame(width:300)
-                .onChange(of:language) { _,_ in
-                    if !model.running && !model.busy && !model.awaitingDevice {
-                        model.status = g3Text("Микшер остановлен","Mixer stopped")
+                Picker(g3Text("Язык","Language"),selection:$language) {
+                    Text("Русский").tag("ru")
+                    Text("English").tag("en")
+                }.pickerStyle(.segmented).frame(width:300)
+                    .onChange(of:language) { _,_ in
+                        if !model.running && !model.busy && !model.awaitingDevice {
+                            model.status = g3Text("Микшер остановлен","Mixer stopped")
+                        }
                     }
-                }
-            Divider()
-            HStack {
-                Text(g3Text("Текущий профиль","Current profile")).bold()
-                Spacer()
-                Button(g3Text("Экспорт профиля…","Export profile…")) { chooseProfile(false) }
-                Button(g3Text("Импорт профиля…","Import profile…")) { chooseProfile(true) }
-            }.disabled(model.running || model.busy || model.awaitingDevice || !model.importing.isEmpty)
-            Text(g3Text("Отключи микшер для переноса настроек, звуков и пресетов VST3 одним файлом.","Disconnect the mixer to transfer settings, sounds and VST3 presets in a single file.")).font(.caption).foregroundStyle(.secondary)
-            if model.exchangingProfile { ProgressView().controlSize(.small) }
-            if !model.profileNote.isEmpty { Text(model.profileNote).textSelection(.enabled) }
-            Divider()
-            Toggle(g3Text("Оставлять микшер в строке меню после закрытия окна","Keep the mixer in the menu bar when closing the window"),isOn:$background)
-            Text(g3Text("Миксы, кнопки и фейдеры продолжат работать. Чтобы полностью выйти, выбери «Завершить G3 Mixer» в строке меню.","Mixes, buttons and faders stay active. To exit, choose Quit G3 Mixer in the menu bar.")).foregroundStyle(.secondary)
-            Divider()
-            Toggle(g3Text("Открывать при входе в macOS","Open at login"),isOn:Binding(get:{
-                launchStatus == .enabled || launchStatus == .requiresApproval
-            },set:{ enabled in
-                launchError = ""
-                do {
-                    if enabled { try SMAppService.mainApp.register() }
-                    else { try SMAppService.mainApp.unregister() }
-                } catch { launchError = error.localizedDescription }
-                launchStatus = SMAppService.mainApp.status
-            }))
-            if launchStatus == .requiresApproval {
-                Button(g3Text("Разрешить в настройках macOS","Allow in macOS settings")) { SMAppService.openSystemSettingsLoginItems() }
             }
-            if !launchError.isEmpty { Text(launchError).foregroundStyle(.orange) }
+            settingsBlock(g3Text("Профили","Profiles"),"person.crop.rectangle") {
+                Button(g3Text("Восстановить резервную копию профиля…","Restore profile backup…")) { restoring = true }
+                    .disabled(model.busy || model.running || model.awaitingDevice)
+                    .confirmationDialog(g3Text("Заменить текущие настройки профиля?","Replace current profile settings?"),isPresented:$restoring) {
+                        Button(g3Text("Восстановить","Restore")) { model.restoreCheckpoint() }
+                    }
+                HStack {
+                    Text(g3Text("Текущий профиль","Current profile")).bold()
+                    Spacer()
+                    Button(g3Text("Экспорт профиля…","Export profile…")) { chooseProfile(false) }
+                    Button(g3Text("Импорт профиля…","Import profile…")) { chooseProfile(true) }
+                }.disabled(model.running || model.busy || model.awaitingDevice || !model.importing.isEmpty)
+                Text(g3Text("Отключи микшер для переноса настроек, звуков и пресетов VST3 одним файлом.","Disconnect the mixer to transfer settings, sounds and VST3 presets in a single file.")).font(.caption).foregroundStyle(.secondary)
+                if model.exchangingProfile { ProgressView().controlSize(.small) }
+                if !model.profileNote.isEmpty { Text(model.profileNote).textSelection(.enabled) }
+            }
+            settingsBlock(g3Text("Запуск и выход","Startup and exit"),"power") {
+                Toggle(g3Text("Оставлять микшер в строке меню после закрытия окна","Keep the mixer in the menu bar when closing the window"),isOn:$background)
+                Text(g3Text("Миксы, кнопки и фейдеры продолжат работать. Чтобы полностью выйти, выбери «Завершить G3 Mixer» в строке меню.","Mixes, buttons and faders stay active. To exit, choose Quit G3 Mixer in the menu bar.")).foregroundStyle(.secondary)
+                Divider()
+                Toggle(g3Text("Открывать при входе в macOS","Open at login"),isOn:Binding(get:{
+                    launchStatus == .enabled || launchStatus == .requiresApproval
+                },set:{ enabled in
+                    launchError = ""
+                    do {
+                        if enabled { try SMAppService.mainApp.register() }
+                        else { try SMAppService.mainApp.unregister() }
+                    } catch { launchError = error.localizedDescription }
+                    launchStatus = SMAppService.mainApp.status
+                }))
+                if launchStatus == .requiresApproval {
+                    Button(g3Text("Разрешить в настройках macOS","Allow in macOS settings")) { SMAppService.openSystemSettingsLoginItems() }
+                }
+                if !launchError.isEmpty { Text(launchError).foregroundStyle(.orange) }
+            }
+            UpdatePanel(checker:model.updates)
         }.onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in
             launchStatus = SMAppService.mainApp.status
         }
@@ -1492,45 +1515,48 @@ struct ArenaView: View {
         }
     }
     private var lights: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            if model.connected {
-                HStack {
-                    Text(model.firmware.isEmpty ? g3Text("Версии G3 не получены","G3 versions unavailable") : model.firmware).font(.callout.monospacedDigit()).textSelection(.enabled)
-                    Spacer()
-                    Button(g3Text("Взять цвета G3","Read G3 colors")) {
-                        model.settings.importLighting(model.deviceLights)
-                        model.commit()
-                    }.disabled(model.deviceLights.isEmpty || model.busy)
-                    .help(g3Text("Скопировать доступные значения подсветки при подключении в профиль","Copy available device colors into this profile"))
-                }
-            }
-            HStack {
-                Text(g3Text("Яркость","Brightness"))
-                Slider(value: Binding(get: { Double(model.settings.brightness ?? 80) }, set: { model.settings.brightness = Int($0); model.commit() }), in: 0...100).frame(width: 210)
-                Text(model.settings.brightness.map { "\($0)%" } ?? g3Text("Как на G3","Device"))
-                Toggle(g3Text("Пульсация яркости с Mac","Pulse brightness from Mac"), isOn: Binding(get: { model.settings.breathing == true }, set: {
-                    model.settings.breathing = $0
-                    if $0 { model.settings.reactive = false }
-                    if model.settings.brightness == nil { model.settings.brightness = 80 }
-                    model.commit()
-                }))
-            }
-            hardwareLights
-            Text(g3Text("Палитра G3","G3 palette")).font(.title2.bold())
-            Text(g3Text("Цвет отправляется при работающем микшере. Прочерк оставляет текущий цвет устройства.","Colors apply while the mixer runs. A dash keeps the current device color.")).font(.callout).foregroundStyle(.secondary)
-            ForEach(0..<9, id: \.self) { i in
-                HStack(spacing: 17) {
-                    Text(i < 5 ? [g3Text("Стрим","Stream"),g3Text("Наушники","Headphones"),g3Text("Чат","Chat"),"Mute",g3Text("Звук включён","Unmuted")][i] : g3Text("Пэд \(i-4)","Pad \(i-4)")).frame(width: 110, alignment: .leading)
-                    ForEach(MatrixSettings.palette(i), id: \.self) { n in
-                        swatch(i, n)
+        VStack(alignment: .leading, spacing: 14) {
+            settingsBlock("MAONO G3","lightbulb.fill") {
+                if model.connected {
+                    HStack {
+                        Text(model.firmware.isEmpty ? g3Text("Версии G3 не получены","G3 versions unavailable") : model.firmware).font(.callout.monospacedDigit()).textSelection(.enabled)
+                        Spacer()
+                        Button(g3Text("Взять цвета G3","Read G3 colors")) {
+                            model.settings.importLighting(model.deviceLights)
+                            model.commit()
+                        }.disabled(model.deviceLights.isEmpty || model.busy)
+                        .help(g3Text("Скопировать доступные значения подсветки при подключении в профиль","Copy available device colors into this profile"))
                     }
-                    Button("—") {
-                        model.settings.lights?.removeValue(forKey: String(i))
+                }
+                HStack {
+                    Text(g3Text("Яркость","Brightness"))
+                    Slider(value: Binding(get: { Double(model.settings.brightness ?? 80) }, set: { model.settings.brightness = Int($0); model.commit() }), in: 0...100).frame(width: 210)
+                    Text(model.settings.brightness.map { "\($0)%" } ?? g3Text("Как на G3","Device"))
+                    Toggle(g3Text("Пульсация яркости с Mac","Pulse brightness from Mac"), isOn: Binding(get: { model.settings.breathing == true }, set: {
+                        model.settings.breathing = $0
+                        if $0 { model.settings.reactive = false }
+                        if model.settings.brightness == nil { model.settings.brightness = 80 }
                         model.commit()
-                    }.help(g3Text("Больше не менять эту зону","Leave this zone unchanged"))
+                    }))
+                }
+                hardwareLights
+            }
+            settingsBlock(g3Text("Цвета кнопок и миксов","Button and mix colors"),"paintpalette") {
+                Text(g3Text("Цвет отправляется при работающем микшере. Прочерк оставляет текущий цвет устройства.","Colors apply while the mixer runs. A dash keeps the current device color.")).font(.callout).foregroundStyle(.secondary)
+                ForEach(0..<9, id: \.self) { i in
+                    HStack(spacing: 17) {
+                        Text(i < 5 ? [g3Text("Стрим","Stream"),g3Text("Наушники","Headphones"),g3Text("Чат","Chat"),"Mute",g3Text("Звук включён","Unmuted")][i] : g3Text("Пэд \(i-4)","Pad \(i-4)")).frame(width: 110, alignment: .leading)
+                        ForEach(MatrixSettings.palette(i), id: \.self) { n in
+                            swatch(i, n)
+                        }
+                        Button("—") {
+                            model.settings.lights?.removeValue(forKey: String(i))
+                            model.commit()
+                        }.help(g3Text("Больше не менять эту зону","Leave this zone unchanged"))
+                    }
                 }
             }
-        }
+    }
     }
     private func swatch(_ i: Int, _ n: Int) -> some View {
         let rgb = n == 7 && i < 3 ? 0x01fff7 : colors[n]
@@ -1636,13 +1662,17 @@ struct ArenaView: View {
             }
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 8) {
-                    nav(0,g3Text("Микшер","Mixer"),"slider.vertical.3")
-                    nav(1,g3Text("Приложения","Apps"),"square.grid.2x2")
-                    nav(3,"SoundPad","square.grid.3x3")
-                    nav(6,g3Text("Горячие клавиши","Shortcuts"),"keyboard")
-                    nav(4,g3Text("Настройки","Settings"),"gearshape")
-                    Spacer()
-                    if page == 0 { quickPads }
+                    if page == 4 {
+                        settingsNavigation
+                    } else {
+                        nav(0,g3Text("Микшер","Mixer"),"slider.vertical.3")
+                        nav(1,g3Text("Приложения","Apps"),"square.grid.2x2")
+                        nav(3,"SoundPad","square.grid.3x3")
+                        nav(6,g3Text("Горячие клавиши","Shortcuts"),"keyboard")
+                        nav(4,g3Text("Настройки","Settings"),"gearshape")
+                        Spacer()
+                        if page == 0 { quickPads }
+                    }
                 }.frame(width: 160).padding(.vertical,8)
 
             ScrollView {
@@ -1658,24 +1688,11 @@ struct ArenaView: View {
                         }
                         pads
                     case 4:
-                        Picker(g3Text("Настройки","Settings"),selection:$settingsPage) {
-                            Text(g3Text("Устройство","Device")).tag(0)
-                            Text(g3Text("Приложение","General")).tag(3)
-                            Text(g3Text("Микрофон","Microphone")).tag(1)
-                            Text("VST3").tag(2)
-                            Text(g3Text("Автоматика","Automation")).tag(5)
-                            Text(g3Text("Диагностика","Diagnostics")).tag(4)
-                        }.labelsHidden().pickerStyle(.segmented)
-                        if settingsPage == 0 { lights }
-                        else if settingsPage == 5 { automation }
-                        else if settingsPage == 4 { diagnostics }
-                        else if settingsPage == 3 { softwareSettings }
-                        else if settingsPage == 1 { voice }
-                        else { effects }
+                        settingsContent
                     default: mixer
                     }
                 }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
-            }.frame(height: 485).background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 18))
+            }.id(page == 4 ? settingsPage : -1).frame(height: 485).background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 18))
             }.frame(height:485)
             HStack(spacing: 22) {
                 meter("XLR", "mic")
@@ -1756,10 +1773,12 @@ struct ArenaView: View {
         }
     }
     private func meter(_ name: String, _ key: String) -> some View {
-        let level = max(0, min(1, model.peaks[key] ?? 0))
-        return VStack(alignment: .leading) {
-            Text(name).font(.caption.bold())
-            ProgressView(value: Double(level.squareRoot())).tint(level > 0.95 ? .red : level > 0.65 ? .yellow : .green).animation(.linear(duration:0.06),value:level)
+        LiveMeter(levels:model.peakLevels) { peaks in
+            let level = max(0, min(1, peaks[key] ?? 0))
+            VStack(alignment: .leading) {
+                Text(name).font(.caption.bold())
+                ProgressView(value: Double(level.squareRoot())).tint(level > 0.95 ? .red : level > 0.65 ? .yellow : .green).animation(.linear(duration:0.06),value:level)
+            }
         }
     }
     private func title(_ bus: MixBus) -> String {
@@ -1804,15 +1823,17 @@ struct ArenaView: View {
                 }.buttonStyle(.plain).help("Mute · " + title(b))
             }
             Slider(value:Binding(get:{r.level},set:{ x in model.master(b){ $0.level=x } }),in:0...1).controlSize(.small).tint(color)
-            VStack(spacing:2) {
-                ForEach(["L","R"],id:\.self) { side in
-                    let level = model.peaks[b.title.lowercased()+side] ?? 0
-                    let db = 20 * log10(max(0.000001,Double(level)))
-                    GeometryReader { geo in
-                        Capsule().fill(.white.opacity(0.1))
-                        Capsule().fill(db >= 0 ? Color.red : db >= -6 ? .yellow : color)
-                            .frame(width:geo.size.width*min(1,max(0,(db+60)/60)))
-                    }.frame(height:4).help(side + String(format:" %.1f dBFS",db))
+            LiveMeter(levels:model.peakLevels) { peaks in
+                VStack(spacing:2) {
+                    ForEach(["L","R"],id:\.self) { side in
+                        let level = peaks[b.title.lowercased()+side] ?? 0
+                        let db = 20 * log10(max(0.000001,Double(level)))
+                        GeometryReader { geo in
+                            Capsule().fill(.white.opacity(0.1))
+                            Capsule().fill(db >= 0 ? Color.red : db >= -6 ? .yellow : color)
+                                .frame(width:geo.size.width*min(1,max(0,(db+60)/60)))
+                        }.frame(height:4).help(side + String(format:" %.1f dBFS",db))
+                    }
                 }
             }
             HStack { Text("−60"); Spacer(); Text("−40"); Spacer(); Text("−20"); Spacer(); Text("0 dB") }
@@ -1962,7 +1983,7 @@ struct ArenaView: View {
                                 .buttonStyle(.plain)
                                 .popover(isPresented:Binding(get:{selectedGroup == id},set:{if !$0 { selectedGroup = nil }})) { groupPanel(id) }
                         } else { sourceLabel(sourceItem(id)) }
-                        ProgressView(value:Double(min(1,model.peaks[id] ?? 0))).tint(accent).controlSize(.mini)
+                        LiveMeter(levels:model.peakLevels) { peaks in ProgressView(value:Double(min(1,peaks[id] ?? 0))).tint(accent).controlSize(.mini) }
                     }.frame(width:154,alignment:.leading)
                     ForEach(order,id: \.rawValue) { b in
                         tableCell(id,b).padding(.vertical,8).background(tint(b).opacity(model.settings.includes(id,b) ? 0.12 : 0.025),in:RoundedRectangle(cornerRadius:6))
@@ -2240,39 +2261,41 @@ struct ArenaView: View {
     }
     private var voice: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text(g3Text("Микрофон XLR","XLR microphone")).font(.title2.bold())
-            VStack(alignment:.leading,spacing:9) {
-                HStack {
-                    Picker("Monitor",selection:Binding(get:{model.hardwareMonitor.map { $0 ? 1 : 0 } ?? -1},set:{model.setControl(0x2058,$0)})) {
-                        Text("—").tag(-1).disabled(true)
-                        Text(g3Text("Выкл","Off")).tag(0)
-                        Text(g3Text("Вкл","On")).tag(1)
-                    }
-                    Picker(g3Text("Шумоподавление G3","G3 noise reduction"),selection:Binding(get:{model.hardwareNoise ?? -1},set:{model.setControl(0x205e,$0)})) {
-                        Text("—").tag(-1).disabled(true)
-                        Text(g3Text("Выкл","Off")).tag(0)
-                        Text(g3Text("Слабое","Low")).tag(1)
-                        Text(g3Text("Сильное","High")).tag(2)
-                        Text("AI").tag(3).disabled(true)
-                    }
-                }.disabled(!model.hostActive || model.busy || model.updatingControl)
-                Text(model.controlMessage.isEmpty ? g3Text("При включённом Monitor голос идёт в наушники напрямую. Стрим и чат продолжают получать обработанный XLR.","Direct Monitor replaces software mic monitoring. Stream and Chat keep processed XLR.") : model.controlMessage).font(.caption).foregroundStyle(.secondary)
+            settingsBlock(g3Text("Вход XLR","XLR input"),"mic.fill") {
+                VStack(alignment:.leading,spacing:9) {
+                    HStack {
+                        Picker("Monitor",selection:Binding(get:{model.hardwareMonitor.map { $0 ? 1 : 0 } ?? -1},set:{model.setControl(0x2058,$0)})) {
+                            Text("—").tag(-1).disabled(true)
+                            Text(g3Text("Выкл","Off")).tag(0)
+                            Text(g3Text("Вкл","On")).tag(1)
+                        }
+                        Picker(g3Text("Шумоподавление G3","G3 noise reduction"),selection:Binding(get:{model.hardwareNoise ?? -1},set:{model.setControl(0x205e,$0)})) {
+                            Text("—").tag(-1).disabled(true)
+                            Text(g3Text("Выкл","Off")).tag(0)
+                            Text(g3Text("Слабое","Low")).tag(1)
+                            Text(g3Text("Сильное","High")).tag(2)
+                            Text("AI").tag(3).disabled(true)
+                        }
+                    }.disabled(!model.hostActive || model.busy || model.updatingControl)
+                    Text(model.controlMessage.isEmpty ? g3Text("При включённом Monitor голос идёт в наушники напрямую. Стрим и чат продолжают получать обработанный XLR.","Direct Monitor replaces software mic monitoring. Stream and Chat keep processed XLR.") : model.controlMessage).font(.caption).foregroundStyle(.secondary)
+                }
             }
-            HStack {
-                Toggle(g3Text("Срез ниже 80 Гц","Low cut at 80 Hz"), isOn: $model.settings.highPass)
-                Toggle(g3Text("Шумовой порог","Noise gate"), isOn: $model.settings.gate)
-            }.onChange(of: model.settings.highPass) { model.commit() }
-                .onChange(of: model.settings.gate) { model.commit() }
-            Picker(g3Text("Голос XLR","XLR pitch"), selection: Binding(get: { model.settings.voiceSemitones ?? 0 }, set: { model.settings.voiceSemitones = $0; model.commit() })) {
-                Text(g3Text("Ниже","Lower")).tag(-5)
-                Text(g3Text("Без эффекта","Natural")).tag(0)
-                Text(g3Text("Выше","Higher")).tag(5)
-            }.pickerStyle(.segmented)
-            Toggle("AI DeepFilter · 35 dB / beta 0.05", isOn: Binding(get: { model.settings.ai == true }, set: { model.setAI($0) }))
-                .disabled(!model.aiReady || model.busy)
-            Text(g3Text("AI работает в отдельном потоке с дополнительным буфером; качество речи и сквозная задержка ещё требуют проверки.","AI uses a separate worker and extra buffering. Voice quality and monitoring latency still need testing.")).font(.caption2).foregroundStyle(.secondary)
-            Divider()
-            equalizer
+            settingsBlock(g3Text("Обработка голоса","Voice processing"),"waveform") {
+                HStack {
+                    Toggle(g3Text("Срез ниже 80 Гц","Low cut at 80 Hz"), isOn: $model.settings.highPass)
+                    Toggle(g3Text("Шумовой порог","Noise gate"), isOn: $model.settings.gate)
+                }.onChange(of: model.settings.highPass) { model.commit() }
+                    .onChange(of: model.settings.gate) { model.commit() }
+                Picker(g3Text("Голос XLR","XLR pitch"), selection: Binding(get: { model.settings.voiceSemitones ?? 0 }, set: { model.settings.voiceSemitones = $0; model.commit() })) {
+                    Text(g3Text("Ниже","Lower")).tag(-5)
+                    Text(g3Text("Без эффекта","Natural")).tag(0)
+                    Text(g3Text("Выше","Higher")).tag(5)
+                }.pickerStyle(.segmented)
+                Toggle("AI DeepFilter · 35 dB / beta 0.05", isOn: Binding(get: { model.settings.ai == true }, set: { model.setAI($0) }))
+                    .disabled(!model.aiReady || model.busy)
+                Text(g3Text("AI работает в отдельном потоке с дополнительным буфером; качество речи и сквозная задержка ещё требуют проверки.","AI uses a separate worker and extra buffering. Voice quality and monitoring latency still need testing.")).font(.caption2).foregroundStyle(.secondary)
+            }
+            settingsBlock(g3Text("Эквалайзер и динамика","EQ and dynamics"),"slider.vertical.3") { equalizer }
         }
     }
     @State private var chainMessage = ""
@@ -2548,19 +2571,21 @@ extension ArenaView {
 
     private func stereoMeter(_ id:String) -> some View {
         let scale = model.settings.effective(id,model.bus)
-        let pair = ["·L","·R"].map { Double((model.peaks[id+$0] ?? model.peaks[id] ?? 0)*scale) }
-        let peak = pair.max() ?? 0
-        return HStack(spacing:2) {
-            ForEach(0..<2,id:\.self) { i in
-                let height = max(0,min(1,1+log10(max(0.001,pair[i]))/3))*108
-                Capsule().fill(.black.opacity(0.5)).frame(width:4,height:108)
-                    .overlay(alignment:.bottom) {
-                        Capsule().fill(pair[i] >= 1 ? Color.red : pair[i] > 0.7 ? .yellow : .green).frame(height:height).animation(reduceMotion ? nil : .linear(duration:0.065),value:height)
-                    }
-            }
-        }.overlay(alignment:.topTrailing) {
-            Text(peak < 0.001 ? "−∞" : String(format:"%.0f",20*log10(peak))).font(.system(size:9).monospacedDigit()).fixedSize().offset(y:-13)
-        }.help("L / R · dBFS")
+        return LiveMeter(levels:model.peakLevels) { peaks in
+            let pair = ["·L","·R"].map { Double((peaks[id+$0] ?? peaks[id] ?? 0)*scale) }
+            let peak = pair.max() ?? 0
+            HStack(spacing:2) {
+                ForEach(0..<2,id:\.self) { i in
+                    let height = max(0,min(1,1+log10(max(0.001,pair[i]))/3))*108
+                    Capsule().fill(.black.opacity(0.5)).frame(width:4,height:108)
+                        .overlay(alignment:.bottom) {
+                            Capsule().fill(pair[i] >= 1 ? Color.red : pair[i] > 0.7 ? .yellow : .green).frame(height:height).animation(reduceMotion ? nil : .linear(duration:0.065),value:height)
+                        }
+                }
+            }.overlay(alignment:.topTrailing) {
+                Text(peak < 0.001 ? "−∞" : String(format:"%.0f",20*log10(peak))).font(.system(size:9).monospacedDigit()).fixedSize().offset(y:-13)
+            }.help("L / R · dBFS")
+        }
     }
 
     private func stripBinding<T>(_ id:String,_ key:WritableKeyPath<StripOptions,T>) -> Binding<T> {
@@ -2624,7 +2649,7 @@ extension ArenaView {
 
     private var automation:some View {
         VStack(alignment:.leading,spacing:16) {
-            GroupBox {
+            settingsBlock(g3Text("Маршрутизация","Routing"),"arrow.triangle.branch") {
                 Picker(g3Text("Отправлять на PC-2","Send to PC-2"),selection:Binding(get:{model.settings.pc2OutputSource ?? -2},set:{ value in
                     model.settings.pc2OutputSource = value == -2 ? nil : value; model.commit()
                 })) {
@@ -2636,14 +2661,14 @@ extension ArenaView {
                 }
                 Text(g3Text("Экспериментально. Вход PC-2 исключён. XLR следует громкости микрофона в чате.","Experimental. Excludes PC-2 input. XLR follows chat mic gain.")).font(.caption)
             }
-            GroupBox {
+            settingsBlock(g3Text("Подсветка","Lighting"),"lightbulb") {
                 Toggle(g3Text("Яркость G3 по уровню наушников","Follow headphone level with G3 brightness"),isOn:Binding(get:{model.settings.reactive == true},set:{ on in
                     model.settings.reactive = on
                     if on { model.settings.breathing = false; model.settings.brightness = model.settings.brightness ?? 80 }
                     model.commit()
                 }))
             }
-            GroupBox {
+            settingsBlock(g3Text("Автосмена профиля","Profile switching"),"rectangle.stack") {
                 HStack {
                     Text(g3Text("При запуске приложения","On app launch")).bold()
                     Spacer()

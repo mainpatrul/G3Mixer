@@ -63,7 +63,7 @@ struct ProfileArchive: Codable {
               (-80 ... -15).contains(d.gateDB), (-48...0).contains(d.threshold),
               (1...16).contains(d.ratio), (-18...0).contains(d.ceiling),
               [-5,0,5].contains(s.voiceSemitones ?? 0),
-              (-1...2).contains(s.encoderBus ?? -1), (-1...2).contains(s.wheelBus ?? -1),
+              (-1...2).contains(s.wheelBus ?? -1),
               (-1...10).contains(s.ringEffect ?? -1), (0...100).contains(s.brightness ?? 0),
               s.padModes == nil || s.padModes?.count == 4 else { throw error }
         for (i,pad) in s.padOptions ?? [:] {

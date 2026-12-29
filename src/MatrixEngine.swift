@@ -778,7 +778,7 @@ final class MatrixEngine {
     func testPad(_ pad: Int, _ mode: String, _ samples: [Float]) {
         voices[pad] = Voice(samples: samples, mode: mode)
     }
-    func testProcess(_ data: [[Float]], names: [String], value: MatrixSettings, monitor: Bool = false, allowed: Bool = false) -> [[Float]] {
+    func testProcess(_ data: [[Float]], names: [String], value: MatrixSettings, monitor: Bool = false, allowed: Bool = false, blocks: Int = 1, observe: ((UInt64, UnsafeMutableAudioBufferListPointer) -> Void)? = nil) -> [[Float]] {
         precondition(data.count == names.count && !data.isEmpty)
         settings = value
         monitoring = monitor; monitorOutputAllowed = allowed
@@ -807,7 +807,11 @@ final class MatrixEngine {
             for b in ins { b.mData!.deallocate() }; for b in outs { b.mData!.deallocate() }
             ins.unsafeMutablePointer.deallocate(); outs.unsafeMutablePointer.deallocate()
         }
-        render(ins.unsafePointer, outs.unsafeMutablePointer)
+        for _ in 0..<blocks {
+            let start = DispatchTime.now().uptimeNanoseconds
+            render(ins.unsafePointer, outs.unsafeMutablePointer)
+            observe?(DispatchTime.now().uptimeNanoseconds-start,outs)
+        }
         return outs.map { Array(UnsafeBufferPointer(start: $0.mData!.assumingMemoryBound(to: Float.self), count: count)) }
     }
     #endif

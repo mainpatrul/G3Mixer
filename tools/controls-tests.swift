@@ -98,14 +98,14 @@ import AVFoundation
         print("PASS XLR dry capture, VST3 chain, bypass, headphones-only playback, isolated active sends")
         var sample = MatrixSettings()
         sample.migrateTabs()
-        sample.encoderBus = -1
+        sample.wheelBus = -1
         sample.pads[1] = url.path
         sample.inserts = [Insert(path:plugin)]
         sample.followPhysical = true
         let archive = try ProfileArchive.pack(sample,root:tmp)
         let loadedProfile = try ProfileArchive.unpack(archive,into:2,installed:[plugin],root:tmp)
         precondition(loadedProfile.profile == 2 && loadedProfile.pads[1] != url.path)
-        precondition(loadedProfile.inserts?.first?.path == plugin && loadedProfile.encoderBus == -1)
+        precondition(loadedProfile.inserts?.first?.path == plugin && loadedProfile.wheelBus == -1)
         precondition(loadedProfile.padOptions?[1]?.waveform == wave && loadedProfile.followPhysical == true)
         sample.padOptions = [0:PadOptions(buses:[])]
         let invalid = try ProfileArchive.pack(sample,root:tmp)
@@ -144,7 +144,7 @@ import AVFoundation
         precondition(model.recordingKey == nil && model.shortcut(6) == nil)
         print("PASS local shortcut capture, mix isolation, key release, cancel")
         model.running = true
-        model.settings.encoderBus = MixBus.chat.rawValue
+        let beforeKnob = MixBus.allCases.map { model.settings.master($0) }
         let hid = G3HID()
         hid.onEvent = { model.handle($0) }
         func packet(_ bytes:[UInt8]) {
@@ -154,16 +154,14 @@ import AVFoundation
             frame.withUnsafeBufferPointer { hid.handle($0.baseAddress!,$0.count) }
         }
         packet([0xc4,15,0,0,3,0x3a,0x20,98,0,0x39,0x20,98,0])
-        precondition(model.encoderValue == 98 && model.settings.master(.chat).level == 0.98)
         packet([0xc4,11,0,0,3,0x39,0x20,10,0])
-        precondition(model.encoderValue == 98)
         packet([0xc4,15,0,0,3,0x3a,0x20,0,0,0x39,0x20,0,0])
-        precondition(model.settings.master(.chat).level == 0 && model.settings.master(.headphone).level == 1)
+        precondition(MixBus.allCases.map { model.settings.master($0) } == beforeKnob)
         model.settings.migrateTabs()
         model.physical = [15,22,nil,nil]
         model.applyPositions()
         precondition(model.settings.route("mic",.headphone).level == 0.15)
-        print("PASS paired encoder, isolated bus, single-write rejection, physical sync")
+        print("PASS knobs leave mixer levels unchanged, physical sync")
         model.shutdown()
         print("PASS legacy shortcuts, conflict, profile persistence, removal, VST bypass setting")
     }

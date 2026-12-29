@@ -29,7 +29,6 @@ struct MatrixSettings: Codable {
     var assignments: [String: String]?
     var useRouter: Bool?
     var automaticOutput: Bool?
-    var encoderBus: Int? // -1 follows the active bus. nil is disabled.
     var followPhysical: Bool?
     var wheelBus: Int?
     // Reserve pair zero for unassigned clients. Never share a pair between independent strips.

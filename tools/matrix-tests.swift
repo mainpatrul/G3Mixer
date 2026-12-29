@@ -49,11 +49,11 @@ import CoreAudio
             precondition(actual.allSatisfy { abs($0 - expected) < 0.00001 }, "wrong mix: \(actual.prefix(4)), expected \(expected)")
         }
         do {
-            var learner = EncoderLearner()
-            precondition(!learner.accept(0x2070,1))
-            precondition(!learner.accept(0x2070,2) && !learner.accept(0x2070,1))
-            precondition(!learner.accept(0x2070,2) && learner.accept(0x2070,1))
-            precondition(!learner.released(0x2070,1))
+            let legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(MatrixSettings())) as! [String:Any]
+            let legacyData = try JSONSerialization.data(withJSONObject:legacy.merging(["encoderBus":1]) { _,new in new })
+            let decoded = try JSONDecoder().decode(MatrixSettings.self,from:legacyData)
+            let saved = try JSONSerialization.jsonObject(with:JSONEncoder().encode(decoded)) as! [String:Any]
+            precondition(saved["encoderBus"] == nil)
             let analyzer = ChannelAnalyzer()
             analyzer.select("music")
             for n in 0..<4096 {
@@ -95,7 +95,7 @@ import CoreAudio
             let startTime = ProcessInfo.processInfo.systemUptime
             var bench:Float = 0
             for _ in 0..<480000 { bench += processor.process((0.2,0.2),mic:0.1).0 }
-            print("PASS encoder learning, spectrum, ducking, checkpoint, FX chain. 10s stereo strip ms:",(ProcessInfo.processInfo.systemUptime-startTime)*1000,bench)
+            print("PASS legacy encoder removal, spectrum, ducking, checkpoint, FX chain. 10s stereo strip ms:",(ProcessInfo.processInfo.systemUptime-startTime)*1000,bench)
         }
         let engine = MatrixEngine()
         let mic = [Float](repeating: 0.1, count: 960)

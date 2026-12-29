@@ -472,6 +472,31 @@ import CoreAudio
         auto.removeChannel("example.4",on:.headphone)
         precondition(auto.routerFits)
         print("PASS automatic stereo allocation, independent level, capacity and release")
+        // A screen recorder capturing the monitor gets the call too. Neither
+        // virtual microphone should contain it with headphone-only assignment.
+        do {
+            var call = MatrixSettings()
+            call.useRouter = true
+            call.monitorBus = .headphone
+            let app = "com.hnc.Discord"
+            call.slots = ["mic","","",""]
+            call.migrateTabs()
+            call.removeChannel("mic",on:.headphone)
+            call.addChannel("mix.System",on:.headphone)
+            call.addChannel(app,on:.headphone)
+            call.addChannel("soundpad",on:.stream)
+            call.set(app,.headphone,MatrixRoute(level:0.58))
+            let pair = call.routerMap[app]! & 255
+            var signal = [Float](repeating:0,count:12*512)
+            for i in 0..<512 {
+                signal[i*12+pair*2] = 0.1
+                signal[i*12+pair*2+1] = -0.1
+            }
+            let result = MatrixEngine().testProcess([signal],names:["router"],value:call,monitor:true,allowed:true,blocks:20)
+            precondition(abs(result[0][0]-0.058)<0.00001 && abs(result[0][1]+0.058)<0.00001)
+            precondition(result.dropFirst().allSatisfy { $0.allSatisfy { $0 == 0 } })
+            print("PASS headphone-only call stays out of Stream, Chat and PC-2")
+        }
         var discord = MatrixSettings()
         discord.slots = ["mix.Chat","mic","",""]
         discord.assignApp("com.hnc.Discord",to:"mix.Chat")
